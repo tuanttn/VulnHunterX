@@ -4,10 +4,7 @@
 
 from __future__ import annotations
 
-import csv
-import hashlib
 import json
-from pathlib import Path
 
 import pytest
 
@@ -228,77 +225,6 @@ def copies(tmp_path):
         (root / "A.java").write_text(SOURCE, encoding="utf-8")
         out[name] = tmp_path / name
     return out
-
-
-def test_sheet_has_no_label_source_or_repository_and_empty_student_columns(copies):
-    pending = [_pending(n, "app-01" if n % 2 else "app-02") for n in range(1, 9)]
-    sheet, key = b.build_sheet(pending, copies, seed="s")
-    assert len(sheet) == len(key) == 8
-    for row in sheet:
-        assert tuple(row) == b.SHEET_COLUMNS
-        assert (
-            row["label_s1"] == row["rationale_s1"] == row["label_s2"] == row["rationale_s2"] == ""
-        )
-    blob = json.dumps(sheet)
-    for forbidden in (
-        _SECRET,
-        "realvuln_human",
-        "app-01",
-        "app-02",
-        "genuine",
-        "false_alarm",
-        "pending",
-    ):
-        assert forbidden not in blob, forbidden
-    # the key, not the sheet, maps back to the alert and its source
-    assert {k["alert_id"] for k in key} == {p["alert_id"] for p in pending}
-    assert {k["source"] for k in key} == {"realvuln_human"}
-
-
-def test_sheet_shows_code_and_data_flow_text(copies):
-    sheet, _ = b.build_sheet([_pending(1, "app-01")], copies, seed="s", window=2)
-    row = sheet[0]
-    assert row["location"] == "src/A.java:11"
-    assert row["code"].splitlines() == [
-        "9: code line 9",
-        "10: code line 10",
-        "11: code line 11",
-        "12: code line 12",
-        "13: code line 13",
-    ]
-    assert "src/A.java:5  code line 5" in row["dataflow"]
-
-
-def test_sheet_order_is_a_fixed_shuffle(copies):
-    pending = [_pending(n, "app-01") for n in range(1, 13)]
-    a, ka = b.build_sheet(pending, copies, seed="s")
-    again, kb = b.build_sheet(list(reversed(pending)), copies, seed="s")
-    other, kc = b.build_sheet(pending, copies, seed="t")
-    assert [k["alert_id"] for k in ka] == [k["alert_id"] for k in kb]  # input order does not matter
-    assert [k["alert_id"] for k in ka] != [k["alert_id"] for k in kc]  # seed does
-    assert [k["alert_id"] for k in ka] != sorted(k["alert_id"] for k in ka)  # actually shuffled
-    assert [r["sheet_id"] for r in a] == [f"S{n:04d}" for n in range(1, 13)]
-    assert again == a and other != a
-
-
-def test_long_data_flow_is_cut_and_says_so(copies):
-    row = _pending(1, "app-01")
-    row["data_flow"] = [{"file": "src/A.java", "line": n} for n in range(1, 21)]
-    sheet, _ = b.build_sheet([row], copies, seed="s", max_steps=5)
-    assert sheet[0]["dataflow"].endswith("... (15 more steps)")
-
-
-def test_write_csv_round_trips_and_hashes(tmp_path, copies):
-    sheet, key = b.build_sheet([_pending(1, "app-01"), _pending(2, "app-02")], copies, seed="s")
-    path = tmp_path / "out" / "sheet.csv"
-    digest = b.write_csv(sheet, b.SHEET_COLUMNS, path)
-    assert digest == hashlib.sha256(path.read_bytes()).hexdigest()
-    assert path.with_name("sheet.csv.sha256").read_text(encoding="utf-8").startswith(digest)
-    with path.open(encoding="utf-8-sig", newline="") as fh:
-        assert list(csv.DictReader(fh)) == sheet
-    key_path = tmp_path / "out" / "key.csv"
-    b.write_csv(key, b.KEY_COLUMNS, key_path)
-    assert "alert_id" in Path(key_path).read_text(encoding="utf-8-sig").splitlines()[0]
 
 
 def test_two_reports_of_the_same_sink_are_one_alert_and_the_extra_is_listed(checkout):

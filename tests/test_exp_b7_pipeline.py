@@ -417,16 +417,12 @@ def test_manifests_load_through_the_adapter_and_have_hashes(built):
     assert report["sha256"]["realapp_manifest.jsonl"]
 
 
-def test_the_sheet_has_the_pending_alerts_and_no_source_or_repo(built):
+def test_manifest_step_no_longer_writes_a_sheet(built):
+    """Sheets are made by ``b7_labels.py packets`` (independent, shuffled, with controls)."""
     _, work, _ = built
-    with (work / "labeling_sheet.csv").open(encoding="utf-8-sig", newline="") as fh:
-        sheet = list(csv.DictReader(fh))
-    assert len(sheet) == 2
-    blob = json.dumps(sheet)
-    for forbidden in ("realvuln", "app-0", "gen-0", "gt-", "genuine", "pending"):
-        assert forbidden not in blob, forbidden
-    with (work / "labeling_key.csv").open(encoding="utf-8-sig", newline="") as fh:
-        assert {r["source"] for r in csv.DictReader(fh)} == {"realvuln_human"}
+    assert not (work / "labeling_sheet.csv").exists()
+    assert not (work / "labeling_key.csv").exists()
+    assert len(_rows(work / "pending_labels.jsonl")) == 2
 
 
 # ── build files: CodeQL must not run the repo's own build tools ──────────────

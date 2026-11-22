@@ -44,16 +44,12 @@ from typing import Any
 
 from scripts.exp.b3a_scan_manifest import SUITE, toolchain, write_manifest
 from scripts.exp.b7_build import (
-    KEY_COLUMNS,
     LABEL_GENUINE,
     LABEL_PENDING,
-    SHEET_COLUMNS,
-    build_sheet,
     count_by,
     flow_leaves_for,
     make_row,
     openvuln_rows,
-    write_csv,
 )
 from scripts.exp.b7_match import (
     load_ground_truth,
@@ -737,10 +733,6 @@ def build_manifests(
         "pending_labels.jsonl": write_manifest(pending, out_dir / "pending_labels.jsonl"),
         "mismatch.jsonl": write_manifest(mismatch, out_dir / "mismatch.jsonl"),
     }
-    copy_dirs = {c: repos_dir / c for c in {r["copy_name"] for r in pending + extra}}
-    sheet, key = build_sheet(pending + extra, copy_dirs, seed=seed)
-    hashes["labeling_sheet.csv"] = write_csv(sheet, SHEET_COLUMNS, out_dir / "labeling_sheet.csv")
-    hashes["labeling_key.csv"] = write_csv(key, KEY_COLUMNS, out_dir / "labeling_key.csv")
 
     report = {
         "seed": seed,

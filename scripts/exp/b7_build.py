@@ -15,14 +15,11 @@ name; the key that maps a sheet row back to its alert is a separate file.
 
 from __future__ import annotations
 
-import csv
 import hashlib
-import random
 from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from benchmarks.adapters.manifest_adapter import numbered_window
 from benchmarks.adapters.openvuln_adapter import _rule_id_from_filename, _rule_matches
 from scripts.exp._java_ast import method_spans
 from scripts.exp.b3a_scan_manifest import flow_leaves_method, parse_alerts
@@ -209,98 +206,3 @@ def _merge_same_alert(
             )
     kept.sort(key=lambda r: (r["file"], r["line"], r["rule_id"]))
     return kept, excluded
-
-
-# ── labelling sheet ──────────────────────────────────────────────────────────
-
-SHEET_COLUMNS = (
-    "sheet_id",
-    "family",
-    "rule_id",
-    "message",
-    "location",
-    "dataflow",
-    "code",
-    "label_s1",
-    "rationale_s1",
-    "label_s2",
-    "rationale_s2",
-)
-KEY_COLUMNS = ("sheet_id", "alert_id", "source", "copy_name")
-
-
-def _line_text(copy_dir: Path, file: str, line: int) -> str:
-    try:
-        lines = (copy_dir / file).read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return ""
-    return lines[line - 1].strip() if 1 <= line <= len(lines) else ""
-
-
-def build_sheet(
-    pending: list[dict[str, Any]],
-    copy_dirs: dict[str, Path],
-    *,
-    seed: str,
-    window: int = 15,
-    max_steps: int = 12,
-) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
-    """Sheet rows (what students see) and the key (``sheet_id`` -> alert), shuffled.
-
-    The order is a fixed shuffle (``seed``), so rows of one repository are not
-    adjacent. No label, source, repository name, model output or ground-truth ID is
-    on the sheet; the student columns start empty.
-    """
-    order = sorted(pending, key=lambda r: r["alert_id"])
-    random.Random(f"{seed}:sheet").shuffle(order)
-    sheet: list[dict[str, str]] = []
-    key: list[dict[str, str]] = []
-    for number, row in enumerate(order, 1):
-        copy_dir = copy_dirs[row["copy_name"]]
-        try:
-            text = (copy_dir / row["file"]).read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            text = ""
-        steps = row["data_flow"][:max_steps]
-        flow = "\n".join(
-            f"{s['file']}:{s['line']}  {_line_text(copy_dir, s['file'], s['line'])}" for s in steps
-        )
-        if len(row["data_flow"]) > max_steps:
-            flow += f"\n... ({len(row['data_flow']) - max_steps} more steps)"
-        sheet_id = f"S{number:04d}"
-        sheet.append(
-            {
-                "sheet_id": sheet_id,
-                "family": row["family"],
-                "rule_id": row["rule_id"],
-                "message": row["message"],
-                "location": f"{row['file']}:{row['line']}",
-                "dataflow": flow,
-                "code": numbered_window(text, row["line"], window),
-                "label_s1": "",
-                "rationale_s1": "",
-                "label_s2": "",
-                "rationale_s2": "",
-            }
-        )
-        key.append(
-            {
-                "sheet_id": sheet_id,
-                "alert_id": row["alert_id"],
-                "source": row["source"],
-                "copy_name": row["copy_name"],
-            }
-        )
-    return sheet, key
-
-
-def write_csv(rows: list[dict[str, str]], columns: tuple[str, ...], path: Path) -> str:
-    """Write a CSV (UTF-8 with BOM so spreadsheets open it) and its ``.sha256``."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8-sig", newline="") as fh:
-        writer = csv.DictWriter(fh, fieldnames=list(columns))
-        writer.writeheader()
-        writer.writerows(rows)
-    digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    path.with_name(path.name + ".sha256").write_text(f"{digest}  {path.name}\n", encoding="utf-8")
-    return digest
