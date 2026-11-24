@@ -26,15 +26,18 @@ from vuln_hunter_x.context.anchor import (
     _norm,
     resolve_anchor,
 )
-from vuln_hunter_x.context.evidence import EvidenceStatus, SourceRef
+from vuln_hunter_x.context.evidence import ContextProviderProtocol, EvidenceStatus, SourceRef
 from vuln_hunter_x.context.extractor import ContextExtractor
+from vuln_hunter_x.context.function_only import FunctionOnlyContextProvider
 from vuln_hunter_x.context.provider import ContextProvider, scan_convention_for
+from vuln_hunter_x.context.repo_paths import resolve_repo_root
 from vuln_hunter_x.context.repo_signals import (
     commented_out_symbol,
     detect_frameworks_for,
     find_repo_root,
 )
 from vuln_hunter_x.context.snippet_provider import SnippetContextProvider
+from vuln_hunter_x.context.source_ast import enclosing_method
 from vuln_hunter_x.core.config import Config, load_config
 from vuln_hunter_x.core.types import (
     CodeContext,
@@ -656,6 +659,7 @@ def _flag_sibling_contradictions(verdicts: list[Verdict]) -> list[Verdict]:
 _COHERENCE_GATE = "coherence_gate"
 # Repository-mode run without full context CSVs (require_repo_context).
 _CONTEXT_GATE = "context_gate"
+_FUNCTION_SCOPE_GATE = "function_scope_gate"
 
 # Explicit conclusion assertions only (with a negation guard). This is NOT
 # prose sentiment analysis (#150 retired that): it detects the one incoherent
@@ -1513,7 +1517,7 @@ class VerificationEngine:
 
     def _effective_context_provider(
         self, finding: Finding, context_result: CodeContext
-    ) -> ContextProvider | SnippetContextProvider | None:
+    ) -> ContextProviderProtocol | None:
         """Return the provider serving this finding's context requests.
 
         The CSV provider when it has context for the repository, otherwise a
@@ -1584,6 +1588,70 @@ class VerificationEngine:
             decision_source=_CONTEXT_GATE,
         )
 
+    def _function_scope_active(self) -> bool:
+        return getattr(self.config.verification, "context_scope", "full") == "function"
+
+    def _function_scope_provider(
+        self, finding: Finding, context_result: CodeContext, line: int
+    ) -> FunctionOnlyContextProvider | str:
+        """The provider for function-only scope, or the reason it cannot be built.
+
+        The slice must be exactly the method (or constructor) that holds the
+        flagged line: not a fallback window around the line, and not a lambda or
+        another nested range."""
+        source = self._read_finding_source(finding)
+        if source is None:
+            return "the source file could not be read"
+        span = enclosing_method(source, finding.lang, line)
+        if span is None:
+            return f"line {line} is not inside a method or constructor of a supported language"
+        if (context_result.start_line, context_result.end_line) != (
+            span.start_line,
+            span.end_line,
+        ):
+            return (
+                f"the context slice (lines {context_result.start_line}-{context_result.end_line}) "
+                f"is not the enclosing method {span.name!r} "
+                f"(lines {span.start_line}-{span.end_line})"
+            )
+        return FunctionOnlyContextProvider(
+            source_ref=SourceRef(
+                repo=finding.repo_name,
+                lang=finding.lang,
+                file=finding.file,
+                start=span.start_line,
+                end=span.end_line,
+            ),
+            function_name=span.name,
+            code=context_result.code,
+        )
+
+    def _function_scope_gate_verdict(self, finding: Finding, reason: str) -> Verdict:
+        """Error verdict when the function-only scope cannot be set up honestly.
+
+        Never a dismissal and never a wider scope: the run is reported as failed
+        so it can be retried or excluded and counted."""
+        logger.error(
+            "function-only scope unavailable for %s:%s: %s",
+            finding.file,
+            finding.start_line,
+            reason,
+        )
+        return Verdict(
+            finding=finding,
+            verdict=VerdictType.ERROR.value,
+            confidence="",
+            reasoning=f"Function-only scope unavailable: {reason}; no wider context was used.",
+            answers=[],
+            raw_response="",
+            model=self.config.llm.model,
+            decision_source=_FUNCTION_SCOPE_GATE,
+        )
+
+    def _repo_signal_root(self, finding: Finding) -> Path | None:
+        """The checked-out repository a repository signal may read, if any."""
+        return resolve_repo_root(self.config.paths.repos_dir, finding.lang, finding.repo_name)
+
     def _verify_legacy_finding(self, finding: Finding) -> Verdict:
         """Verify a single finding (legacy model-verdict path)."""
         # Get questions (pass CWE IDs for Semgrep/OpenGrep CWE-based matching)
@@ -1620,7 +1688,13 @@ class VerificationEngine:
         missing_context = self._missing_required_context(finding)
         if missing_context is not None:
             return self._context_gate_verdict(finding, missing_context)
-        effective_provider = self._effective_context_provider(finding, context_result)
+        scoped: FunctionOnlyContextProvider | None = None
+        if self._function_scope_active():
+            built = self._function_scope_provider(finding, context_result, anchor.analysis_line)
+            if isinstance(built, str):
+                return self._function_scope_gate_verdict(finding, built)
+            scoped = built
+        effective_provider = scoped or self._effective_context_provider(finding, context_result)
 
         # Pre-fetch additional context declared by guided questions
         prefetched_context: dict[str, str] = {}
@@ -1632,7 +1706,7 @@ class VerificationEngine:
                 f"shown around the re-aligned location; reason about the construct "
                 f"there, not about whatever occupies line {anchor.reported_line}."
             )
-        if questions.additional_context and effective_provider:
+        if questions.additional_context and effective_provider and scoped is None:
             prefetch_requests = self._build_prefetch_requests(
                 questions.additional_context,
                 context_result.function_name,
@@ -1705,12 +1779,21 @@ class VerificationEngine:
         # operator → not an external trust boundary). Fail-safe: {} when unknown.
         prefetched_context.update(_dataflow_source_note(finding.dataflow_path, finding.rule_id))
 
+        # Repository signals read the checked-out repository. They are pinned to
+        # that repository (never the enclosing project) and are off in the
+        # function-only scope, where nothing outside the method may be read.
+        signal_root = self._repo_signal_root(finding) if scoped is None else None
+
         # Framework signal (P2.1): tell the verifier the repo's actual web
         # framework so it reasons about THIS one instead of guessing (the dvpwa
         # run argued about "FastAPI/Django" for an aiohttp app). Best-effort and
         # cached per repo root.
         try:
-            frameworks = detect_frameworks_for(finding.file, finding.lang)
+            frameworks = (
+                detect_frameworks_for(finding.file, finding.lang, repo_root=signal_root)
+                if signal_root is not None
+                else ()
+            )
         except Exception:  # never let a context signal break verification
             frameworks = ()
         if frameworks:
@@ -1726,7 +1809,16 @@ class VerificationEngine:
         # app.py). Flag it so the model weights reachability rather than
         # confirming a dead-code pattern as a live bug.
         try:
-            unwired = commented_out_symbol(finding.file, context_result.function_name, finding.lang)
+            unwired = (
+                commented_out_symbol(
+                    finding.file,
+                    context_result.function_name,
+                    finding.lang,
+                    repo_root=signal_root,
+                )
+                if signal_root is not None
+                else False
+            )
         except Exception:
             unwired = False
         if unwired:
@@ -1938,7 +2030,13 @@ class VerificationEngine:
         missing_context = self._missing_required_context(finding)
         if missing_context is not None:
             return self._context_gate_verdict(finding, missing_context)
-        effective_provider = self._effective_context_provider(finding, context_result)
+        scoped: FunctionOnlyContextProvider | None = None
+        if self._function_scope_active():
+            built = self._function_scope_provider(finding, context_result, anchor.analysis_line)
+            if isinstance(built, str):
+                return self._function_scope_gate_verdict(finding, built)
+            scoped = built
+        effective_provider = scoped or self._effective_context_provider(finding, context_result)
 
         sc_samples = getattr(self.config.verification, "self_consistency_samples", 1) or 1
         if sc_samples > 1:

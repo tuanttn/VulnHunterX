@@ -151,13 +151,30 @@ def detect_frameworks(repo_root: str, lang: str) -> tuple[str, ...]:
     return tuple(sorted(found))
 
 
-def detect_frameworks_for(file_path: str | Path, lang: str) -> tuple[str, ...]:
+def _signal_root(file_path: str | Path, repo_root: str | Path | None) -> Path | None:
+    """The tree a repository signal may read.
+
+    An explicit ``repo_root`` pins the scan to that repository and never climbs.
+    Without it the root is guessed by walking up from *file_path*, which for a
+    repository-relative path resolves against the current directory and can end
+    at the enclosing project, so callers that know the repository pass it.
+    """
+    if repo_root is not None:
+        root = Path(repo_root)
+        return root if root.is_dir() else None
+    return find_repo_root(file_path)
+
+
+def detect_frameworks_for(
+    file_path: str | Path, lang: str, repo_root: str | Path | None = None
+) -> tuple[str, ...]:
     """File-based convenience over :func:`detect_frameworks`.
 
-    Resolves the repo root from *file_path* then delegates to the cached
-    root-keyed detector. Returns ``()`` when no root is found.
+    Resolves the repo root (from *repo_root*, else from *file_path*) then
+    delegates to the cached root-keyed detector. Returns ``()`` when no root is
+    found.
     """
-    root = find_repo_root(file_path)
+    root = _signal_root(file_path, repo_root)
     if root is None:
         return ()
     return detect_frameworks(str(root), lang or "")
@@ -262,7 +279,9 @@ def _live_called_index(repo_root: str, lang: str) -> frozenset[str]:
     return frozenset(called)
 
 
-def commented_out_symbol(file_path: str | Path, symbol: str, lang: str) -> bool:
+def commented_out_symbol(
+    file_path: str | Path, symbol: str, lang: str, repo_root: str | Path | None = None
+) -> bool:
     """True if *symbol* looks defined-but-unwired (disabled) in the repo.
 
     Fires only when *symbol* appears in COMMENTED-OUT CODE somewhere **and** is
@@ -273,7 +292,7 @@ def commented_out_symbol(file_path: str | Path, symbol: str, lang: str) -> bool:
     """
     if not symbol or symbol.startswith("<"):
         return False
-    root = find_repo_root(file_path)
+    root = _signal_root(file_path, repo_root)
     if root is None:
         return False
     root_s = str(root)
