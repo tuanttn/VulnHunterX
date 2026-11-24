@@ -7,7 +7,8 @@ Holds every piece of evidence a sample may cite, under a stable ID: the primary
 code slice (``L#``), the scanner dataflow (``D#``), and retrieved typed results
 (``R#``). Retrieved entries carry the P2a ``EvidenceResult`` typed fields
 (status/scope/exhaustive/kind) so the support layer can judge admissibility
-without ever reading the prose ``prompt_content``.
+without ever reading the prose ``prompt_content``. The text is kept in
+``EvidenceEntry.content`` for the optional citation quote check only.
 """
 
 from __future__ import annotations
@@ -49,6 +50,10 @@ class EvidenceEntry:
     requested_for_slots: frozenset[str] = frozenset()
     target: SymbolRef | None = None
     provenance: tuple[SourceRef | SymbolRef, ...] = ()
+    # The text a citation may quote: the code slice for ``L#``, the retrieved
+    # ``prompt_content`` for ``R#``. Only ``quote_check`` reads it; the support
+    # profiles above still judge the typed fields alone.
+    content: str = ""
 
 
 class EvidenceLedger:
@@ -74,6 +79,7 @@ class EvidenceLedger:
             origin=EvidenceOrigin.LOCAL_SLICE,
             summary=summary,
             source_ref=source_ref,
+            content=summary,
         )
         self._entries.append(entry)
         return entry
@@ -101,6 +107,7 @@ class EvidenceLedger:
             requested_for_slots=requested_for,
             target=result.request.target,
             provenance=result.provenance,
+            content=result.prompt_content,
         )
         self._entries.append(entry)
         return entry

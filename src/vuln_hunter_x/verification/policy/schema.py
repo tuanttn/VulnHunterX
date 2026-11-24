@@ -37,6 +37,9 @@ class FactClaim:
     slot: str
     value: str
     evidence: tuple[str, ...]
+    # Parallel to ``evidence``: the code line quoted for each citation, or None
+    # when the citation was a bare id. Read only by the optional quote check.
+    quotes: tuple[str | None, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -65,6 +68,23 @@ class SchemaError(ValueError):
         super().__init__("; ".join(errors))
 
 
+def _parse_citations(
+    slot: str, raw_evidence: list | tuple, errors: list[str]
+) -> list[tuple[str, str | None]] | None:
+    """Citations are bare ids or ``{"id": ..., "quote": ...}`` mappings."""
+    parsed: list[tuple[str, str | None]] = []
+    for i, item in enumerate(raw_evidence):
+        if isinstance(item, Mapping):
+            if "id" not in item:
+                errors.append(f"evidence for slot {slot!r} item {i} needs an 'id'")
+                return None
+            quote = item.get("quote")
+            parsed.append((str(item["id"]), quote if isinstance(quote, str) else None))
+        else:
+            parsed.append((str(item), None))
+    return parsed
+
+
 def parse_assessment(
     raw: Mapping[str, object], policy: FamilyPolicy, ledger: EvidenceLedger
 ) -> Assessment:
@@ -90,13 +110,17 @@ def parse_assessment(
         if not isinstance(raw_evidence, (list, tuple)):
             errors.append(f"evidence for slot {slot!r} must be a list")
             continue
-        evidence = tuple(str(e) for e in raw_evidence)
+        parsed_evidence = _parse_citations(slot, raw_evidence, errors)
+        if parsed_evidence is None:
+            continue
+        evidence = tuple(eid for eid, _ in parsed_evidence)
+        quotes = tuple(q for _, q in parsed_evidence)
         if value != UNRESOLVED:
             missing = [eid for eid in evidence if not ledger.has(eid)]
             if missing:
                 errors.append(f"slot {slot!r} cites unknown evidence {missing}")
                 continue
-        fact_claims[slot] = FactClaim(slot=slot, value=value, evidence=evidence)
+        fact_claims[slot] = FactClaim(slot=slot, value=value, evidence=evidence, quotes=quotes)
 
     requests: list[EvidenceRequestSpec] = []
     raw_requests = raw.get("evidence_requests", []) or []

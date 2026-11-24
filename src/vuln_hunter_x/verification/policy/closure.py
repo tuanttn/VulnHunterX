@@ -32,6 +32,7 @@ from vuln_hunter_x.llm.decision_strategy import Abstain, Finalize, Repair, Retri
 from vuln_hunter_x.verification.policy.entailment import entail
 from vuln_hunter_x.verification.policy.ledger import EvidenceLedger
 from vuln_hunter_x.verification.policy.models import NMD, FamilyPolicy, PolicyDecision
+from vuln_hunter_x.verification.policy.quote_check import cited_entries
 from vuln_hunter_x.verification.policy.schema import UNRESOLVED, SchemaError, parse_assessment
 from vuln_hunter_x.verification.policy.support import is_admissible
 
@@ -83,6 +84,7 @@ class PolicyClosureController:
         max_retrieval_rounds: int = 3,
         max_unique_requests: int = 8,
         max_repairs: int = 1,
+        require_quotes: bool = False,
     ) -> None:
         self._policy = policy
         self._provider = provider
@@ -92,6 +94,9 @@ class PolicyClosureController:
         self._max_retrieval_rounds = max_retrieval_rounds
         self._max_unique_requests = max_unique_requests
         self._max_repairs = max_repairs
+        self._require_quotes = require_quotes
+        # Citations the quote check turned away, for the result metadata.
+        self.rejected_citations: list[dict[str, str]] = []
         self._retrieval_rounds = 0
         self._repairs = 0
         self._seen: set[tuple[EvidenceKind, str]] = set()
@@ -149,11 +154,13 @@ class PolicyClosureController:
         for slot, claim in assessment.fact_claims.items():
             if claim.value == UNRESOLVED:
                 continue
-            looked_up = (self._ledger.get(eid) for eid in claim.evidence)
-            cited = [entry for entry in looked_up if entry is not None]
+            cited, rejected = cited_entries(
+                self._ledger, claim, self._finding.lang, require_quotes=self._require_quotes
+            )
+            self.rejected_citations.extend(rejected)
             if is_admissible(self._policy, slot, claim.value, cited):
                 facts[slot] = claim.value
-                evidence_ids.extend(claim.evidence)
+                evidence_ids.extend(entry.id for entry in cited)
         return facts, evidence_ids
 
     def _retrieve(self, specs) -> bool:

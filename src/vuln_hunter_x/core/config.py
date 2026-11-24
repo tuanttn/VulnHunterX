@@ -13,6 +13,9 @@ from typing import Any
 import yaml
 
 from vuln_hunter_x.core.constants import (
+    CONTEXT_SCOPES,
+    DEFAULT_CITATION_QUOTE_CHECK,
+    DEFAULT_CONTEXT_SCOPE,
     DEFAULT_LLM_MAX_TOKENS,
     DEFAULT_LLM_MODEL,
     DEFAULT_LLM_PROVIDER,
@@ -20,7 +23,17 @@ from vuln_hunter_x.core.constants import (
     DEFAULT_LLM_TEMPERATURE,
     DEFAULT_MAX_ITERATIONS,
     DEFAULT_OLLAMA_BASE_URL,
+    DEFAULT_POLICY_RULES_PROMPT,
+    DEFAULT_POLICY_VARIANT,
+    POLICY_VARIANTS,
 )
+
+
+def _choice(name: str, value: Any, allowed: tuple[str, ...]) -> str:
+    """Return ``value`` if it is one of ``allowed``, else raise ValueError."""
+    if value not in allowed:
+        raise ValueError(f"{name} must be one of {', '.join(allowed)}; got {value!r}")
+    return str(value)
 
 
 def _load_ollama_api_keys() -> list[str]:
@@ -102,6 +115,11 @@ class VerificationConfig:
     # snippet-provider fallback. Off by default so the CLI keeps its
     # source-only fallback; repository-mode benchmark runs turn it on.
     require_repo_context: bool = False
+    # Experiment switches of the policy path; see core/constants.py.
+    citation_quote_check: bool = DEFAULT_CITATION_QUOTE_CHECK
+    policy_rules_prompt: bool = DEFAULT_POLICY_RULES_PROMPT
+    policy_variant: str = DEFAULT_POLICY_VARIANT
+    context_scope: str = DEFAULT_CONTEXT_SCOPE
     # Self-consistency voting (CISC, ACL 2025): when > 1, run N independent
     # analyses at ``self_consistency_temperature`` and take confidence-
     # weighted majority vote. ``self_consistency_tie_break`` is "fp" (the
@@ -215,6 +233,18 @@ class Config:
             max_iterations=data.get("max_iterations", DEFAULT_MAX_ITERATIONS),
             force_decision=data.get("force_decision", True),
             require_repo_context=bool(data.get("require_repo_context", False)),
+            citation_quote_check=bool(
+                data.get("citation_quote_check", DEFAULT_CITATION_QUOTE_CHECK)
+            ),
+            policy_rules_prompt=bool(data.get("policy_rules_prompt", DEFAULT_POLICY_RULES_PROMPT)),
+            policy_variant=_choice(
+                "policy_variant",
+                data.get("policy_variant", DEFAULT_POLICY_VARIANT),
+                POLICY_VARIANTS,
+            ),
+            context_scope=_choice(
+                "context_scope", data.get("context_scope", DEFAULT_CONTEXT_SCOPE), CONTEXT_SCOPES
+            ),
             self_consistency_samples=int(data.get("self_consistency_samples", 1)),
             self_consistency_temperature=float(data.get("self_consistency_temperature", 0.7)),
             self_consistency_tie_break=str(data.get("self_consistency_tie_break", "fp")),

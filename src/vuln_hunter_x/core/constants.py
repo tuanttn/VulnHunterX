@@ -48,6 +48,22 @@ PROMPT_SLICE_BUDGET_WINDOW_LINES = 80
 
 # ── Verification defaults ─────────────────────────────────────────────
 DEFAULT_MAX_ITERATIONS = 10
+# Experiment switches of the policy path (all off by default so that every
+# existing language and policy keeps its current behaviour). The benchmark
+# harness turns them on for experiment runs.
+#   citation_quote_check: a citation of local or retrieved code must quote one
+#       code line of the cited item; comment-only quotes are rejected.
+#   policy_rules_prompt: the assessment prompt carries the verdict table, the
+#       evidence rules and the confidence scale as text.
+#   policy_variant: "enforced" computes the verdict in code; "prompt_only" takes
+#       the model's own verdict.
+#   context_scope: "function" serves only the method that holds the flagged line.
+DEFAULT_CITATION_QUOTE_CHECK = False
+DEFAULT_POLICY_RULES_PROMPT = False
+DEFAULT_POLICY_VARIANT = "enforced"
+DEFAULT_CONTEXT_SCOPE = "full"
+POLICY_VARIANTS = ("enforced", "prompt_only")
+CONTEXT_SCOPES = ("full", "function")
 
 # ── Timeout defaults (seconds) ────────────────────────────────────────
 TIMEOUT_GIT_CLONE = 300  # 5 minutes
