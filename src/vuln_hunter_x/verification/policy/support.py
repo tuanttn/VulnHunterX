@@ -104,6 +104,37 @@ _PROFILES: dict[str, Callable[[Sequence[EvidenceEntry]], bool]] = {
 
 PROFILE_NAMES = frozenset(_PROFILES)
 
+# One plain-language sentence per profile, for the experiment prompt that states
+# every evidence rule as text (``verification.policy_rules_prompt``). It must
+# say exactly what the predicate above checks, no more and no less; a test pins
+# that every profile has a sentence. Ids: [L..] code slice, [D..] scanner data
+# flow, [R..] retrieved item (its header shows status, scope and complete).
+PROFILE_TEXT: dict[str, str] = {
+    "LOCAL_POSITIVE": "a line of the code slice [L..] that shows it",
+    "LOCAL_OR_DATAFLOW": "a line of the code slice [L..], or the scanner data flow [D..]",
+    "LOCAL_OR_COMPLETE_ABSENCE": (
+        "a line of the code slice [L..], or a retrieved item [R..] with status=not_found_complete "
+        "and scope=file, repository_source or repository_index that is not a framework search"
+    ),
+    "LOCAL_OR_FOUND": "a line of the code slice [L..], or a retrieved item [R..] with status=found",
+    "CONCRETE_PATH": (
+        "a line of the code slice [L..], the scanner data flow [D..], "
+        "or a retrieved item [R..] with status=found"
+    ),
+    "EXHAUSTIVE_ENCODER": (
+        "a retrieved item [R..] with status=found and complete=yes that is not a framework search"
+    ),
+    "LOCAL_OR_EXHAUSTIVE": (
+        "a line of the code slice [L..], or a retrieved item [R..] with status=found "
+        "and complete=yes that is not a framework search"
+    ),
+    "COMPLETE_REPO_ABSENCE": (
+        "a retrieved item [R..] with status=not_found_complete and scope=file, "
+        "repository_source or repository_index that is not a framework search"
+    ),
+    "ANY_CITATION": "any cited item",
+}
+
 # Profiles whose predicate is defensible but whose *semantics* are not trustworthy
 # yet, and which are therefore never selectable from a policy — regardless of what
 # the producers can emit. Satisfiability is not semantic correctness, so promotion

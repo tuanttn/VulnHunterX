@@ -29,7 +29,15 @@ number. ``call_log`` names a JSONL file that receives one record per model
 call (see ``vuln_hunter_x/llm/call_log.py``).
 
 Options: ``route=auto`` uses the policy registry; ``route=legacy`` empties it
-(``PolicyRegistry([])``) so every finding takes the legacy multi-turn path.
+(``PolicyRegistry([])``) so every finding takes the legacy multi-turn path;
+``route=prompt-only`` uses the registry but takes the model's own verdict
+(every rule is written into the prompt, nothing is enforced in code).
+
+Experiment switches (all default off, so other uses are unchanged):
+``citation_quote_check`` (a citation must quote a code line, not a comment),
+``policy_rules_prompt`` (the verdict table and evidence rules as prompt text;
+always on for ``route=prompt-only``) and ``context_scope=function`` (only the
+method that holds the flagged line is available, for every route).
 """
 
 from __future__ import annotations
@@ -64,6 +72,8 @@ from vuln_hunter_x.verification.engine import VerificationEngine
 from vuln_hunter_x.verification.policy.loader import PolicyRegistry
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
+_ROUTES = ("auto", "legacy", "prompt-only")
+_SCOPES = ("full", "function")
 
 
 def _safe_component(value: str) -> bool:
@@ -82,7 +92,20 @@ class RepoContextApproach(VulnHunterXApproach):
             _to_bool, default=True, help="Force TP/FP after max_iterations."
         ),
         "route": OptionSpec(
-            str, default="auto", help="auto (policy registry) | legacy (no policies)."
+            str,
+            default="auto",
+            help="auto (policy registry) | legacy (no policies) | prompt-only (model's verdict).",
+        ),
+        "citation_quote_check": OptionSpec(
+            _to_bool, default=False, help="A citation must quote a code line, not a comment."
+        ),
+        "policy_rules_prompt": OptionSpec(
+            _to_bool,
+            default=False,
+            help="State the verdict table and evidence rules in the prompt.",
+        ),
+        "context_scope": OptionSpec(
+            str, default="full", help="full | function (only the method of the flagged line)."
         ),
         "repos_dir": OptionSpec(str, default="", help="Repos root (default: project repos/)."),
         "output_dir": OptionSpec(
@@ -122,6 +145,9 @@ class RepoContextApproach(VulnHunterXApproach):
             seed=options.get("seed", "default"),
             temperature=options.get("temperature", "default"),
             call_log=Path(options["call_log"]) if options.get("call_log") else None,
+            citation_quote_check=options.get("citation_quote_check", False),
+            policy_rules_prompt=options.get("policy_rules_prompt", False),
+            context_scope=options.get("context_scope", "full"),
         )
 
     def __init__(
@@ -139,9 +165,16 @@ class RepoContextApproach(VulnHunterXApproach):
         seed: str | int | None = "default",
         temperature: str | float | None = "default",
         call_log: Path | None = None,
+        citation_quote_check: bool = False,
+        policy_rules_prompt: bool = False,
+        context_scope: str = "full",
     ) -> None:
-        if route not in ("auto", "legacy"):
-            raise ValueError(f"route must be 'auto' or 'legacy', got {route!r}")
+        if route not in _ROUTES:
+            raise ValueError(f"route must be one of {', '.join(_ROUTES)}, got {route!r}")
+        if context_scope not in _SCOPES:
+            raise ValueError(
+                f"context_scope must be one of {', '.join(_SCOPES)}, got {context_scope!r}"
+            )
         super().__init__(
             provider=provider,
             model=model,
@@ -151,6 +184,10 @@ class RepoContextApproach(VulnHunterXApproach):
             force_decision=force_decision,
         )
         self._route = route
+        self._citation_quote_check = bool(citation_quote_check)
+        # The prompt-only variant is defined by having every rule as prompt text.
+        self._policy_rules_prompt = bool(policy_rules_prompt) or route == "prompt-only"
+        self._context_scope = context_scope
         self._repos_dir = repos_dir or (_PROJECT_ROOT / "repos")
         self._output_dir = output_dir or (_PROJECT_ROOT / "output")
         self._require_context = require_context
@@ -171,6 +208,9 @@ class RepoContextApproach(VulnHunterXApproach):
         return {
             **self.run_labels,
             "route": self._route,
+            "citation_quote_check": self._citation_quote_check,
+            "policy_rules_prompt": self._policy_rules_prompt,
+            "context_scope": self._context_scope,
             "max_iterations": self._max_iterations,
             "force_decision": self._force_decision,
             "require_context": self._require_context,
@@ -205,6 +245,10 @@ class RepoContextApproach(VulnHunterXApproach):
                 "verbosity": "quiet",
                 "force_decision": self._force_decision,
                 "require_repo_context": self._require_context,
+                "citation_quote_check": self._citation_quote_check,
+                "policy_rules_prompt": self._policy_rules_prompt,
+                "policy_variant": "prompt_only" if self._route == "prompt-only" else "enforced",
+                "context_scope": self._context_scope,
                 **self._sampling,
                 "paths": {
                     "repos_dir": str(self._repos_dir),
@@ -346,7 +390,7 @@ def _context_status(
 
 def _end_reason(verdict: Any, source: str, policy_decision: dict | None) -> str:
     """Why the run stopped: the policy terminal reason, a gate, or the legacy outcome."""
-    if source == "policy" and policy_decision:
+    if source in ("policy", "prompt_only") and policy_decision:
         return str(policy_decision.get("terminal_reason") or "policy")
     if source != "legacy_model":
         return source

@@ -60,6 +60,7 @@ from vuln_hunter_x.verification.policy.loader import (
     PolicyOverlapError,
     load_policy_registry,
 )
+from vuln_hunter_x.verification.policy.prompt_only import PromptOnlyClosureController
 from vuln_hunter_x.verification.policy.voting import aggregate_policy_decisions
 
 logger = logging.getLogger(__name__)
@@ -1957,15 +1958,18 @@ class VerificationEngine:
                 finding, policy, [s[0] for s in samples], [s[1] for s in samples]
             )
 
-        verdict, decision = self._run_policy_sample(
+        verdict, decision, record = self._run_policy_sample(
             finding, policy, questions, context_result, effective_provider, None
         )
-        return self._finalize_policy_verdict(verdict, policy, decision)
+        return self._finalize_policy_verdict(verdict, policy, decision, record)
 
     def _run_policy_sample(
         self, finding, policy, questions, context_result, provider, temperature
-    ) -> tuple[Verdict, object]:
-        """Run one closure sample with a fresh ledger; return (verdict, decision)."""
+    ) -> tuple[Verdict, object, dict]:
+        """Run one closure sample with a fresh ledger.
+
+        Returns ``(verdict, decision, record)``; ``record`` is the controller's
+        per-turn record (claimed and admissible facts, diagnostics)."""
         ledger = EvidenceLedger()
         ledger.add_local_slice(
             SourceRef(
@@ -1979,12 +1983,15 @@ class VerificationEngine:
         )
         if finding.dataflow_path:
             ledger.add_scanner_dataflow(" -> ".join(finding.dataflow_path))
-        controller = PolicyClosureController(
+        controller_cls = self._policy_controller_class()
+        controller = controller_cls(
             policy=policy,
             provider=provider,
             finding=finding,
             model=self.llm_client.model,
             ledger=ledger,
+            require_quotes=self.config.verification.citation_quote_check,
+            rules_prompt=self.config.verification.policy_rules_prompt,
         )
         verdict = self.llm_client.analyze(
             finding=finding,
@@ -2001,22 +2008,43 @@ class VerificationEngine:
             temperature=temperature,
             decision_strategy=controller,
         )
-        return verdict, controller.last_decision
+        return verdict, controller.last_decision, controller.last_record
+
+    def _policy_controller_class(self) -> type[PolicyClosureController]:
+        """The controller of the configured variant (enforced unless told otherwise)."""
+        if self.config.verification.policy_variant == "prompt_only":
+            return PromptOnlyClosureController
+        return PolicyClosureController
+
+    def _experiment_variant_active(self) -> bool:
+        v = self.config.verification
+        return v.policy_variant != "enforced" or v.policy_rules_prompt or v.citation_quote_check
 
     @staticmethod
-    def _policy_decision_record(policy, decision) -> dict:
-        return {
-            "family": decision.family,
+    def _policy_decision_record(policy, decision, record: dict | None = None) -> dict:
+        out = {
+            "family": decision.family if decision is not None else policy.family,
             "version": policy.version,
-            "terminal_reason": decision.terminal_reason,
-            "facts": dict(decision.facts),
-            "evidence_ids": list(decision.evidence_ids),
+            "terminal_reason": decision.terminal_reason
+            if decision is not None
+            else "max_iterations",
+            "facts": dict(decision.facts) if decision is not None else {},
+            "evidence_ids": list(decision.evidence_ids) if decision is not None else [],
         }
+        if record:
+            out.update(record)
+        return out
 
-    def _finalize_policy_verdict(self, verdict: Verdict, policy, decision) -> Verdict:
-        verdict.decision_source = "policy"
-        if decision is not None:
-            verdict.policy_decision = self._policy_decision_record(policy, decision)
+    def _finalize_policy_verdict(
+        self, verdict: Verdict, policy, decision, record: dict | None = None
+    ) -> Verdict:
+        prompt_only = self.config.verification.policy_variant == "prompt_only"
+        verdict.decision_source = "prompt_only" if prompt_only else "policy"
+        experiment = self._experiment_variant_active()
+        if decision is not None or (record and experiment):
+            verdict.policy_decision = self._policy_decision_record(
+                policy, decision, record if experiment else None
+            )
         return verdict
 
     def _aggregate_policy_samples(self, finding, policy, verdicts, decisions) -> Verdict:
