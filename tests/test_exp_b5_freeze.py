@@ -16,6 +16,19 @@ from scripts.exp import freeze as fz
 from scripts.exp.b5_data import DataError, Run, load_runs
 
 CFG = an.load_config()
+VALUES = {"model_id": "mock", "provider": "mock", "temperature": "none", "hard_condition": "function-only",
+          "client_version": "test", "codeql_version": "2.27.4"}
+
+
+@pytest.fixture()
+def real_spec(tmp_path, monkeypatch):
+    """The repository's freeze spec without the (large, machine-specific) copy trees."""
+    spec = json.loads(fz.SPEC_PATH.read_text(encoding="utf-8"))
+    spec["trees"] = []
+    path = tmp_path / "spec.json"
+    path.write_text(json.dumps(spec), encoding="utf-8")
+    monkeypatch.setattr(fz, "SPEC_PATH", path)
+    return spec
 
 # ── freeze tool ──────────────────────────────────────────────────────────────
 
@@ -140,30 +153,109 @@ def test_a_value_may_not_contradict_the_analysis_constants(tree):
     assert same[0]["value/bootstrap_seed"]
 
 
-def test_build_and_verify_roundtrip_with_the_real_spec(tmp_path):
+def test_build_and_verify_roundtrip_with_the_real_spec(tmp_path, real_spec):
     out = tmp_path / "freeze.sha256"
-    info = fz.build(out, exp_data=None, values={"model_id": "mock", "provider": "mock", "temperature": "none", "hard_condition": "function-only", "client_version": "test"},
-                    externals={}, allow_missing=True)
-    assert info["entries"] > 50 and "sample_list" in info["missing"]
-    assert fz.verify(out, exp_data=None) == []
+    info = fz.build(out, exp_data=None, values=dict(VALUES), externals={}, allow_missing=True)
+    assert info["entries"] > 100 and "sample_list" in info["missing"]
     again = tmp_path / "again" / "freeze.sha256"
-    fz.build(again, exp_data=None, values={"model_id": "mock", "provider": "mock", "temperature": "none", "hard_condition": "function-only", "client_version": "test"},
-             externals={}, allow_missing=True)
+    fz.build(again, exp_data=None, values=dict(VALUES), externals={}, allow_missing=True)
     assert out.read_bytes() == again.read_bytes()  # the file reproduces on a second run
     text = out.read_text(encoding="utf-8")
-    assert "repo/scripts/exp/analysis_config.json" in text and "repo/config/policies/sql_injection_java.yaml" in text
-    assert "repo/src/vuln_hunter_x/verification/policy/closure.py" in text
-    assert "repo/scripts/exp/freeze.py" in text and "value/bootstrap_seed" in text
+    for name in ("repo/scripts/exp/analysis_config.json", "repo/config/policies/sql_injection_java.yaml",
+                 "repo/src/vuln_hunter_x/verification/policy/closure.py", "repo/scripts/exp/freeze.py",
+                 "repo/config/queries/tools/java/functions.ql", "repo/pyproject.toml",
+                 "repo/src/vuln_hunter_x/questions/loader.py", "value/bootstrap_seed", "value/python_version",
+                 "value/package_litellm", "value/codeql_version"):
+        assert name in text, name
 
 
-def test_verify_reports_a_changed_frozen_value_through_the_companion_file(tmp_path):
+def test_an_incomplete_freeze_does_not_verify_as_a_match(tmp_path, real_spec):
     out = tmp_path / "freeze.sha256"
-    fz.build(out, exp_data=None, values={"model_id": "mock", "provider": "mock", "temperature": "none", "hard_condition": "function-only", "client_version": "test"},
-             externals={}, allow_missing=True)
-    values = json.loads((tmp_path / "freeze.values.json").read_text(encoding="utf-8"))
-    values["explicit_values"]["model_id"] = "other"
-    (tmp_path / "freeze.values.json").write_text(json.dumps(values), encoding="utf-8")
-    assert fz.verify(out, exp_data=None) == ["CHANGED  value/model_id"]
+    fz.build(out, exp_data=None, values=dict(VALUES), externals={}, allow_missing=True)
+    changes = fz.verify(out, exp_data=None)
+    assert changes and changes[0].startswith("INCOMPLETE") and "sample_list" in changes[0]
+    assert fz.main(["verify", "--freeze", str(out)]) == 1
+
+
+def test_a_complete_freeze_verifies(tmp_path, real_spec):
+    ext = tmp_path / "exp"
+    ext.mkdir()
+    for name in ("sample.jsonl", "code_book.md"):
+        (ext / name).write_text("x\n", encoding="utf-8")
+    spec = json.loads(fz.SPEC_PATH.read_text(encoding="utf-8"))
+    spec["externals"] = {}
+    fz.SPEC_PATH.write_text(json.dumps(spec), encoding="utf-8")
+    out = tmp_path / "freeze.sha256"
+    info = fz.build(out, exp_data=ext, values=dict(VALUES),
+                    externals={"sample_list": "sample.jsonl", "code_book": "code_book.md"})
+    assert info["missing"] == []
+    assert fz.verify(out, exp_data=ext) == []
+    (ext / "sample.jsonl").write_text("changed\n", encoding="utf-8")
+    assert fz.verify(out, exp_data=ext) == ["CHANGED  ext/sample_list"]
+
+
+def test_the_hard_condition_must_be_a_known_one(tmp_path, real_spec):
+    with pytest.raises(fz.FreezeError, match="hard_condition"):
+        fz.build(tmp_path / "f.sha256", exp_data=None, values={**VALUES, "hard_condition": "anything"}, externals={}, allow_missing=True)
+
+
+def test_import_closure_follows_static_and_lazy_imports(tmp_path):
+    root = tmp_path
+    (root / "benchmarks" / "sub").mkdir(parents=True)
+    (root / "src" / "vuln_hunter_x").mkdir(parents=True)
+    (root / "benchmarks" / "__init__.py").write_text("", encoding="utf-8")
+    (root / "benchmarks" / "sub" / "__init__.py").write_text("", encoding="utf-8")
+    (root / "src" / "vuln_hunter_x" / "__init__.py").write_text("", encoding="utf-8")
+    (root / "benchmarks" / "main.py").write_text("import os\nfrom benchmarks.sub import helper\n\ndef f():\n    from vuln_hunter_x import core\n", encoding="utf-8")
+    (root / "benchmarks" / "sub" / "helper.py").write_text("import json\n", encoding="utf-8")
+    (root / "src" / "vuln_hunter_x" / "core.py").write_text("X = 1\n", encoding="utf-8")
+    (root / "benchmarks" / "unused.py").write_text("Y = 2\n", encoding="utf-8")
+    got = fz.import_closure(root, ["benchmarks/main.py"])
+    assert "benchmarks/sub/helper.py" in got and "src/vuln_hunter_x/core.py" in got
+    assert "benchmarks/unused.py" not in got and "benchmarks/__init__.py" in got
+
+
+def test_every_file_the_harness_imports_is_frozen_by_the_real_spec(tmp_path, real_spec):
+    entries, meta = fz.build_entries(root=fz.REPO_ROOT, exp_data=None, values=dict(VALUES), externals={}, allow_missing=True)
+    closure = fz.import_closure(fz.REPO_ROOT, real_spec["closure_entries"])
+    assert len(closure) > 30
+    assert all(f"repo/{rel}" in entries for rel in closure)
+    for rel in ("src/vuln_hunter_x/questions/loader.py", "src/vuln_hunter_x/llm/decision_strategy.py",
+                "src/vuln_hunter_x/core/types.py", "benchmarks/adapters/ground_truth.py"):
+        assert f"repo/{rel}" in entries, rel
+
+
+def test_trees_are_hashed_as_one_line_each(tmp_path):
+    root = tmp_path / "repo"
+    (root / "repos" / "java" / "a" / "src").mkdir(parents=True)
+    (root / "repos" / "java" / "a" / "src" / "A.java").write_text("class A {}\n", encoding="utf-8")
+    (root / "src").mkdir()
+    (root / "src" / "x.py").write_text("x = 1\n", encoding="utf-8")
+    spec = {"groups": {"code": ["src/*.py"]}, "externals": {}, "required_externals": [], "required_values": [],
+            "text_suffixes": [".py", ".java"], "trees": ["repos/java/a"]}
+    first, _ = fz.build_entries(root=root, exp_data=None, values={"client_version": "1"}, externals={}, spec=spec)
+    assert "tree/repos/java/a" in first
+    (root / "repos" / "java" / "a" / "src" / "A.java").write_text("class A { int x; }\n", encoding="utf-8")
+    second, _ = fz.build_entries(root=root, exp_data=None, values={"client_version": "1"}, externals={}, spec=spec)
+    assert fz.diff(first, second) == ["CHANGED  tree/repos/java/a"]
+    spec["trees"] = ["repos/java/none"]
+    with pytest.raises(fz.FreezeError, match="no directory"):
+        fz.build_entries(root=root, exp_data=None, values={"client_version": "1"}, externals={}, spec=spec)
+
+
+def test_a_run_is_checked_against_the_freeze(tmp_path, real_spec):
+    out = tmp_path / "freeze.sha256"
+    fz.build(out, exp_data=None, values=dict(VALUES), externals={}, allow_missing=True)
+    runs = [Run("a", "TP", "enforced", "full", 1, "TP", models_returned=("mock-2026-01",)),
+            Run("b", "TP", "enforced", "full", 1, "TP", models_returned=("other-model",))]
+    info = fz.check_run_against_freeze(out, config_path=None, hard_condition="function-only", runs=runs)
+    assert info["returned_ids_not_matching_the_frozen_model"] == ["other-model"] and info["complete"] is False
+    with pytest.raises(fz.FreezeError, match="hard condition"):
+        fz.check_run_against_freeze(out, config_path=None, hard_condition="misleading-comment", runs=runs)
+    other = tmp_path / "config.json"
+    other.write_text(fz.CONFIG_PATH.read_text(encoding="utf-8").replace("20261126", "1"), encoding="utf-8")
+    with pytest.raises(fz.FreezeError, match="not the frozen one"):
+        fz.check_run_against_freeze(out, config_path=other, hard_condition="function-only", runs=runs)
 
 
 def test_malformed_freeze_file_is_refused():
@@ -171,12 +263,13 @@ def test_malformed_freeze_file_is_refused():
         fz.parse("not a hash line\n")
 
 
-def test_cli_build_verify_and_exit_codes(tmp_path, capsys):
+def test_cli_build_verify_and_exit_codes(tmp_path, capsys, real_spec):
     out = tmp_path / "f.sha256"
     argv = ["build", "--out", str(out), "--allow-missing", "--value", "model_id=m", "--value", "provider=p",
             "--value", "temperature=none", "--value", "hard_condition=function-only", "--value", "client_version=t"]
+    argv += ["--value", "codeql_version=2.27.4"]
     assert fz.main(argv) == 0
-    assert fz.main(["verify", "--freeze", str(out)]) == 0
+    assert fz.main(["verify", "--freeze", str(out)]) == 1  # built with --allow-missing: incomplete
     assert fz.main(["build", "--out", str(out), "--value", "oops"]) == 2
     assert fz.main(["build", "--out", str(tmp_path / "g.sha256"), "--value", "model_id=m"]) == 2  # required items missing
 
@@ -197,14 +290,20 @@ def _dev_runs(po_wd_by_cond, *, enf_wd=0.0, n=20):
 
 def test_hard_condition_is_the_one_where_prompt_only_dismisses_more():
     ix = an.index_runs(_dev_runs({"function-only": 2, "misleading-comment": 6}))
-    sel = fc.select_hard_condition(ix, [f"g{i}" for i in range(20)], None, CFG, 3)
+    sel = fc.select_hard_condition(ix, [f"g{i}" for i in range(20)], {f"t{i}": {"label": "genuine", "flow_leaves_method": True} for i in range(10)}, CFG, 3)
     assert sel["selected"] == "misleading-comment" and sel["tie"] is False
 
 
 def test_a_tie_goes_to_function_only():
     ix = an.index_runs(_dev_runs({"function-only": 4, "misleading-comment": 4}))
-    sel = fc.select_hard_condition(ix, [f"g{i}" for i in range(20)], None, CFG, 3)
+    sel = fc.select_hard_condition(ix, [f"g{i}" for i in range(20)], {f"t{i}": {"label": "genuine", "flow_leaves_method": True} for i in range(10)}, CFG, 3)
     assert sel["selected"] == "function-only" and sel["tie"] is True
+
+
+def test_the_thirty_percent_rule_cannot_be_skipped():
+    ix = an.index_runs(_dev_runs({"function-only": 5, "misleading-comment": 3}))
+    with pytest.raises(DataError, match="needs the OWASP test manifest"):
+        fc.select_hard_condition(ix, [f"g{i}" for i in range(20)], None, CFG, 3)
 
 
 def test_function_only_needs_thirty_percent_of_genuine_test_flows_to_leave_the_method():
@@ -230,12 +329,16 @@ def pilot(tmp_path):
 
 def test_all_five_checks_are_reported_with_their_failure_action(pilot):
     path, manifest = pilot
-    report = fc.run_checks(load_runs([path]), manifest, hard_condition="function-only", cfg=CFG)
+    runs = load_runs([path])
+    calls = [_call(r.run_id) for r in runs if r.method in ("enforced", "prompt_only", "no_requirements") and r.predicted != "ERROR"]
+    report = fc.run_checks(runs, manifest, hard_condition="function-only", call_records=calls, cfg=CFG)
     assert [c["check"] for c in report["checks"]] == ["instrument", "coverage", "decided_share", "no_harm", "room"]
     assert all(c["on_fail"] and isinstance(c["passed"], bool) for c in report["checks"])
     assert report["hard_condition"]["selected"] == "function-only"
     assert report["development_alerts"] == 150 and report["genuine"] == 90 and report["false_alarms"] == 60
     assert report["all_pass"] == all(c["passed"] for c in report["checks"])
+    assert report["blocking_pass"] == all(c["passed"] for c in report["checks"] if c["check"] != "room")
+    assert report["runs_not_in_manifest"] == 0
     by = {c["check"]: c for c in report["checks"]}
     assert by["instrument"]["passed"] is True  # the mock logs run id, model id and context path
 
@@ -314,29 +417,57 @@ def test_coverage_is_per_family_and_needs_ninety_percent():
     assert fc.coverage([], fam, CFG)["passed"] is False
 
 
+def _call(run_id="r", **over):
+    """A record as ``LLMClient._log_call`` writes it: the run labels at the top level."""
+    rec = {"run_id": run_id, "entry_id": "a", "approach": "vulnhunterx-repo", "ts": "t", "call_index": 1,
+           "model_requested": "m", "model_returned": "m-2026", "client": "litellm", "client_version": "1.109.1",
+           "params_sent": {"seed_sent": False, "temperature_sent": False},
+           "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4}}
+    return {**rec, **over}
+
+
+def _good_run(run_id="r"):
+    return Run("a", "TP", "enforced", "full", 1, "TP", run_id=run_id, models_returned=("m",), has_context_path=True)
+
+
 def test_instrument_needs_run_id_model_id_and_a_real_context_path():
-    good = Run("a", "TP", "enforced", "full", 1, "TP", run_id="r", models_returned=("m",), has_context_path=True)
-    assert fc.instrument([good])["passed"] is True
+    calls = [_call()]
+    assert fc.instrument([_good_run()], calls)["passed"] is True
     for bad in (
         Run("a", "TP", "enforced", "full", 1, "TP", run_id="", models_returned=("m",), has_context_path=True),
         Run("a", "TP", "enforced", "full", 1, "TP", run_id="r", models_returned=(), has_context_path=True),
         Run("a", "TP", "enforced", "full", 1, "TP", run_id="r", models_returned=("m",), has_context_path=False),
     ):
-        assert fc.instrument([bad])["passed"] is False
+        assert fc.instrument([bad], calls)["passed"] is False
     failed = Run("a", "TP", "enforced", "full", 1, "ERROR", run_id="r")
-    assert fc.instrument([failed])["passed"] is True  # a failed run may have made no call; it keeps its run id
+    out = fc.instrument([failed, _good_run("r2")], [_call("r2")])
+    assert out["passed"] is True and out["failed_runs_skipped"] == 1
     single = Run("a", "TP", "single_call", "full", 1, "TP")
-    assert fc.instrument([single])["passed"] is True  # not a repository-mode method
+    assert fc.instrument([single, _good_run()], calls)["passed"] is True  # not a repository-mode method
 
 
-def test_instrument_checks_the_call_log_records():
-    run = Run("a", "TP", "enforced", "full", 1, "TP", run_id="r", models_returned=("m",), has_context_path=True)
-    call = {"model_returned": "m", "client_version": "1.109.1", "params_sent": {"seed_sent": False},
-            "usage": {"input_tokens": 3, "output_tokens": 1}, "call_context": {"run_id": "r"}}
-    assert fc.instrument([run], [call])["passed"] is True
-    for key in ("model_returned", "client_version", "params_sent", "usage", "call_context"):
-        broken = {k: v for k, v in call.items() if k != key}
+def test_instrument_without_call_logs_is_not_checked_and_does_not_pass():
+    out = fc.instrument([_good_run()], None)
+    assert out["passed"] is False and out["status"].startswith("NOT CHECKED")
+    assert fc.instrument([_good_run()], [])["passed"] is False
+    assert fc.instrument([_good_run("zzz")], [_call("r")])["passed"] is False  # no call of the pilot runs
+
+
+def test_instrument_checks_the_real_call_log_record_shape():
+    run = _good_run()
+    for key in ("model_returned", "client_version", "params_sent", "usage", "run_id"):
+        broken = {k: v for k, v in _call().items() if k != key}
         assert fc.instrument([run], [broken])["passed"] is False, key
+
+
+def test_a_failed_call_and_a_preflight_probe_do_not_fail_the_check():
+    failed = _call(model_returned=None, error={"type": "Timeout"}, usage=None)
+    del failed["usage"]
+    probe = {"phase": "preflight", "client_version": "1.109.1", "params_sent": {}, "model_returned": "m"}
+    out = fc.instrument([_good_run()], [_call(), failed, probe])
+    assert out["passed"] is True and out["failed_calls"] == 1 and out["preflight_probes_skipped"] == 1
+    no_version = {k: v for k, v in failed.items() if k != "client_version"}
+    assert fc.instrument([_good_run()], [_call(), no_version])["passed"] is False  # still needs its version
 
 
 def test_incomplete_pilot_is_refused(pilot):
@@ -346,12 +477,42 @@ def test_incomplete_pilot_is_refused(pilot):
         fc.run_checks(runs, manifest, hard_condition="function-only", cfg=CFG)
 
 
-def test_cli_exit_codes(pilot, tmp_path):
+def test_a_result_label_that_disagrees_with_the_dev_manifest_is_an_error(pilot):
+    path, manifest = pilot
+    manifest = {**manifest, "a0000": {**manifest["a0000"], "label": "false_alarm"}}
+    with pytest.raises(DataError, match="label"):
+        fc.run_checks(load_runs([path]), manifest, hard_condition="function-only", cfg=CFG)
+
+
+def test_an_explicit_function_only_is_checked_against_the_thirty_percent_rule(pilot):
+    path, manifest = pilot
+    runs = load_runs([path])
+    few = {f"t{i}": {"label": "genuine", "flow_leaves_method": i < 2} for i in range(10)}
+    with pytest.raises(DataError, match="not a candidate"):
+        fc.run_checks(runs, manifest, hard_condition="function-only", test_manifest=few, cfg=CFG)
+    report = fc.run_checks(runs, manifest, hard_condition="function-only", cfg=CFG)
+    assert report["hard_condition"]["rule_30pct"].startswith("NOT CHECKED")
+
+
+def test_cli_needs_call_logs_and_room_alone_does_not_block(pilot, tmp_path, capsys):
+    import json as _json
+
     path, _ = pilot
     out = tmp_path / "checks.json"
-    code = fc.main(["--results", str(path), "--manifest", str(path / "manifest.jsonl"), "--hard-condition", "function-only", "--out", str(out)])
-    assert code in (0, 3) and json.loads(out.read_text(encoding="utf-8"))["checks"]
-    assert fc.main(["--results", str(tmp_path / "nope"), "--manifest", str(path / "manifest.jsonl"), "--out", str(out)]) == 1
+    base = ["--results", str(path), "--manifest", str(path / "manifest.jsonl"), "--hard-condition", "function-only", "--out", str(out)]
+    with pytest.raises(SystemExit):
+        fc.main(base)  # --call-logs is required
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    runs = load_runs([path])
+    (logs / "llm_calls_x.jsonl").write_text(
+        "".join(_json.dumps(_call(r.run_id)) + "\n" for r in runs if r.method in ("enforced", "prompt_only", "no_requirements") and r.predicted != "ERROR"),
+        encoding="utf-8")
+    code = fc.main([*base, "--call-logs", str(logs)])
+    report = _json.loads(out.read_text(encoding="utf-8"))
+    assert code == (0 if report["blocking_pass"] else 3)
+    assert fc.main(["--results", str(tmp_path / "nope"), "--manifest", str(path / "manifest.jsonl"), "--call-logs", str(logs), "--out", str(out)]) == 1
+    assert "hard condition:" in capsys.readouterr().out
 
 
 # ── sample ───────────────────────────────────────────────────────────────────

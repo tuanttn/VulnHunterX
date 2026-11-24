@@ -22,5 +22,6 @@
     "pooled_when_false_alarms_below": 20,
     "function_only_min_leaving_share": 0.30
   },
-  "owasp_sample_min_genuine": 300
+  "owasp_sample_min_genuine": 300,
+  "min_alerts_for_interval": 10
 }

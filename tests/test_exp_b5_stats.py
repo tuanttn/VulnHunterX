@@ -303,6 +303,7 @@ def test_krippendorff_alpha_nominal():
     # alpha = 1 - (n - 1) * 4 / (n_a * n_b * 2) = 1 - 7 * 4 / 32 = 0.125
     assert st.krippendorff_alpha_nominal(pairs) == pytest.approx(0.125)
     assert st.raw_agreement(pairs) == 0.5
-    assert st.krippendorff_alpha_nominal([("a", "a"), ("a", "a")]) == 1.0
+    # every coding is the same code: alpha is 0/0, not 1 (the paper reports the raw agreement)
+    assert st.krippendorff_alpha_nominal([("a", "a"), ("a", "a")]) is None
     with pytest.raises(ValueError):
         st.krippendorff_alpha_nominal([])

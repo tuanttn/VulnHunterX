@@ -10,16 +10,19 @@
       "src/vuln_hunter_x/verification/policy/support.py",
       "src/vuln_hunter_x/verification/policy/schema.py"
     ],
-    "policies": ["config/policies/*.yaml"],
-    "questions": ["config/prompts/*.yaml"],
+    "policies": [
+      "config/policies/*.yaml"
+    ],
+    "questions": [
+      "config/prompts/*.yaml"
+    ],
     "code": [
       "src/vuln_hunter_x/verification/engine.py",
       "src/vuln_hunter_x/verification/policy/*.py",
       "src/vuln_hunter_x/context/*.py",
-      "src/vuln_hunter_x/llm/client.py",
-      "src/vuln_hunter_x/llm/call_log.py",
-      "src/vuln_hunter_x/core/constants.py",
-      "src/vuln_hunter_x/core/config.py",
+      "src/vuln_hunter_x/llm/*.py",
+      "src/vuln_hunter_x/questions/*.py",
+      "src/vuln_hunter_x/core/*.py",
       "benchmarks/approaches/*.py",
       "benchmarks/adapters/manifest_adapter.py",
       "benchmarks/scripts/run_benchmark.py"
@@ -29,6 +32,14 @@
       "scripts/exp/freeze.py",
       "scripts/exp/analysis_config.json",
       "scripts/exp/freeze_spec.json"
+    ],
+    "queries": [
+      "config/queries/tools/java/*.ql",
+      "config/queries/tools/java/qlpack.yml"
+    ],
+    "environment": [
+      "pyproject.toml",
+      "config/*.yaml"
     ]
   },
   "externals": {
@@ -38,7 +49,54 @@
     "dev_manifest": "work/dev/dev_manifest.jsonl",
     "dev_manifest_mc": "work/dev/dev_manifest_mc.jsonl"
   },
-  "required_externals": ["sample_list", "code_book"],
-  "required_values": ["model_id", "provider", "temperature", "hard_condition"],
-  "text_suffixes": [".py", ".yaml", ".yml", ".json", ".jsonl", ".md", ".txt", ".csv"]
+  "required_externals": [
+    "sample_list",
+    "code_book"
+  ],
+  "required_values": [
+    "model_id",
+    "provider",
+    "temperature",
+    "hard_condition",
+    "codeql_version"
+  ],
+  "text_suffixes": [
+    ".py",
+    ".yaml",
+    ".yml",
+    ".json",
+    ".jsonl",
+    ".md",
+    ".txt",
+    ".csv",
+    ".java",
+    ".ql",
+    ".toml"
+  ],
+  "closure_entries": [
+    "benchmarks/scripts/run_benchmark.py",
+    "benchmarks/approaches/repo_context.py",
+    "benchmarks/approaches/single_shot_cwe.py",
+    "benchmarks/adapters/manifest_adapter.py"
+  ],
+  "trees": [
+    "repos/java/shopapp-java*",
+    "repos/java/suite-java*",
+    "repos/java/webgoat-java*",
+    "repos/java/vulnerableapp-java*",
+    "repos/java/app-*",
+    "repos/java/gen-*",
+    "repos/java/oss-*",
+    "output/java/shopapp-java*/context",
+    "output/java/suite-java*/context",
+    "output/java/webgoat-java*/context",
+    "output/java/vulnerableapp-java*/context",
+    "output/java/app-*/context",
+    "output/java/gen-*/context",
+    "output/java/oss-*/context"
+  ],
+  "tree_suffixes": [
+    ".java",
+    ".csv"
+  ]
 }

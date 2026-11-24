@@ -13,6 +13,7 @@ verdict), ``ERROR`` the run failed. Only ``FP`` is a dismissal.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -56,15 +57,55 @@ class Run:
         return self.predicted == PRED_DISMISS
 
 
-def method_of(approach: str, meta: Mapping[str, Any]) -> str:
-    if approach == "single-shot-cwe":
+# ``run_benchmark.py`` writes the effective name into the file: with --repeats/--condition
+# the "approach" field is e.g. ``vulnhunterx-repo_auto_full_r1`` or ``single-shot-cwe_full_r1``.
+_NAME_RE = re.compile(
+    r"^(?P<base>vulnhunterx-repo|single-shot-cwe)"
+    r"(?:_(?P<route>auto|prompt-only|legacy))?"
+    r"(?:_(?P<condition>full|function-only|misleading-comment))?"
+    r"(?:_r(?P<repeat>\d+))?$"
+)
+
+
+def parse_approach_name(approach: str) -> dict[str, str | None]:
+    """``{base, route, condition, repeat}`` of an effective approach name (None when absent)."""
+    m = _NAME_RE.match(approach)
+    if not m:
+        return {"base": approach, "route": None, "condition": None, "repeat": None}
+    return m.groupdict()
+
+
+def _agree(what: str, from_meta: object, from_name: object, where: str) -> str | None:
+    if from_meta in (None, "") or from_name in (None, ""):
+        value = from_meta if from_meta not in (None, "") else from_name
+        return None if value in (None, "") else str(value)
+    if str(from_meta) != str(from_name):
+        raise DataError(f"{where}: {what} is {from_meta!r} in the result but {from_name!r} in the approach name")
+    return str(from_meta)
+
+
+def method_of(approach: str, meta: Mapping[str, Any], where: str = "") -> str:
+    name = parse_approach_name(approach)
+    base = name["base"]
+    if base == "single-shot-cwe":
         return "single_call"
-    if approach == "vulnhunterx-repo":
-        route = str(meta.get("route", ""))
+    if base == "vulnhunterx-repo":
+        route = _agree("route", meta.get("route"), name["route"], where or approach)
         if route not in METHOD_BY_ROUTE:
-            raise DataError(f"vulnhunterx-repo result with unknown route {route!r}")
+            raise DataError(f"{where or approach}: vulnhunterx-repo result with unknown route {route!r}")
         return METHOD_BY_ROUTE[route]
-    return approach
+    return str(base)
+
+
+def condition_and_repeat(approach: str, meta: Mapping[str, Any], where: str) -> tuple[str, int]:
+    """Condition and repeat of a run, from its metadata and its file's approach name.
+    A repository-mode run with neither source is an error: a default would be a trap."""
+    name = parse_approach_name(approach)
+    cond = _agree("condition", meta.get("condition"), name["condition"], where)
+    rep = _agree("repeat", meta.get("repeat"), name["repeat"], where)
+    if name["base"] in ("vulnhunterx-repo", "single-shot-cwe") and (cond is None or rep is None):
+        raise DataError(f"{where}: no condition or repeat in the result or in the approach name {approach!r}")
+    return cond or "full", int(rep) if rep is not None else 1
 
 
 def _confidence_level(meta: Mapping[str, Any]) -> int:
@@ -83,33 +124,38 @@ def load_runs(paths: Iterable[Path], *, allow_partial: bool = False) -> list[Run
         files += sorted(p.glob("*_results.json")) if p.is_dir() else [p]
     runs: list[Run] = []
     seen: dict[tuple[str, str, str, int], str] = {}
+    label_seen: dict[str, tuple[str, str]] = {}
     for file in files:
         try:
             data = json.loads(file.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise DataError(f"{file.name}: not readable ({exc})") from exc
+        if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+            raise DataError(f"{file.name}: not a results file")
         if data.get("status") != "completed" and not allow_partial:
             raise DataError(f"{file.name}: status is {data.get('status')!r}, not 'completed'")
         approach = str(data.get("approach", ""))
-        for item in data.get("results", []):
+        for item in data["results"]:
             meta = item.get("result_metadata") or {}
             label = item.get("ground_truth_label")
-            if label not in ("TP", "FP"):
-                raise DataError(f"{file.name}: {item.get('entry_id')}: label {label!r}")
-            method = method_of(approach, meta)
-            condition = str(meta.get("condition", "full"))
-            repeat = int(meta.get("repeat", 1))
             alert = str(item["entry_id"])
+            where = f"{file.name}: {alert}"
+            if label not in ("TP", "FP"):
+                raise DataError(f"{where}: label {label!r}")
+            if label_seen.setdefault(alert, (label, file.name))[0] != label:
+                raise DataError(f"{where}: label {label} here but {label_seen[alert][0]} in {label_seen[alert][1]}")
+            method = method_of(approach, meta, where)
+            condition, repeat = condition_and_repeat(approach, meta, where)
             key = (alert, method, condition, repeat)
             if key in seen:
                 raise DataError(
-                    f"{file.name}: {alert} appears twice for {method}/{condition}/r{repeat} "
+                    f"{where}: appears twice for {method}/{condition}/r{repeat} "
                     f"(also in {seen[key]}); a retried run must replace the first one"
                 )
             seen[key] = file.name
             predicted = str(item.get("predicted_label", ""))
             if predicted not in (PRED_KEEP, PRED_DISMISS, PRED_UNRESOLVED, PRED_FAILED):
-                raise DataError(f"{file.name}: {alert}: unknown prediction {predicted!r}")
+                raise DataError(f"{where}: unknown prediction {predicted!r}")
             record = meta.get("policy_decision")
             runs.append(
                 Run(

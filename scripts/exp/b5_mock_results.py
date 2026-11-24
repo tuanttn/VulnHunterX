@@ -87,6 +87,10 @@ def _result(alert: dict[str, Any], method: str, cond: str, repeat: int, rng: ran
         "models_returned": ["mock-model-2026"] if predicted != "ERROR" else [],
         "context_path": "output/java/mock/context" if context and method != "single_call" else "",
     }
+    if predicted == "ERROR":
+        # a crash row of the harness carries only the run labels: no route, no model ids
+        for key in ("route", "models_returned", "context_path", "decision_source", "end_reason"):
+            meta.pop(key, None)
     if method in ("enforced", "prompt_only") and predicted != "ERROR":
         level = 1 + int(rng.random() * 5)
         meta["policy_decision"] = {
@@ -138,12 +142,13 @@ def write_mock(
                     prop.get((a["alert_id"], cond), 0.5))
             for a in alerts
         ]
-        name_approach = "single-shot-cwe" if method == "single_call" else approach
+        base = "single-shot-cwe" if method == "single_call" else approach
         route = ROUTE_OF.get(method)
-        suffix = "_".join([*([route] if route else []), cond, f"r{repeat}"])
-        file = out_dir / f"{DATASET}_{name_approach}_{suffix}_results.json"
+        # the harness writes the effective name (approach + route + condition + repeat)
+        effective = base + "_" + "_".join([*([route] if route else []), cond, f"r{repeat}"])
+        file = out_dir / f"{DATASET}_{effective}_results.json"
         file.write_text(
-            json.dumps({"approach": name_approach, "dataset": DATASET, "status": "completed", "results": results}, indent=1),
+            json.dumps({"approach": effective, "dataset": DATASET, "status": "completed", "results": results}, indent=1),
             encoding="utf-8",
         )
     return alerts

@@ -32,7 +32,15 @@ from pathlib import Path
 from typing import Any
 
 from scripts.exp.b5_analysis import HARD_CONDITIONS, _repeats_of, index_runs, load_config
-from scripts.exp.b5_data import PRED_FAILED, PRED_KEEP, DataError, Run, load_manifest, load_runs
+from scripts.exp.b5_data import (
+    PRED_FAILED,
+    PRED_KEEP,
+    DataError,
+    Run,
+    check_labels,
+    load_manifest,
+    load_runs,
+)
 
 _EPS = 1e-12  # rates are means of fractions; a rule written as ">= 8%" must hold at exactly 8%
 
@@ -85,38 +93,57 @@ def _decided_rate(ix: Mapping, method: str, cond: str, alerts: Sequence[str], re
 
 
 def instrument(runs: Iterable[Run], call_records: Sequence[Mapping[str, Any]] | None = None) -> dict[str, Any]:
+    """Run IDs, returned model IDs and context paths of the runs; client version,
+    parameters sent, tokens and run ID of every logged call.
+
+    A call record is what ``LLMClient._log_call`` writes: the run labels at the top level
+    (``run_id`` among them), ``model_returned``, ``client_version``, ``params_sent`` and
+    ``usage``. A failed call has no returned model ID and no usage and is checked for the
+    client version and the parameters only; a preflight probe (``phase``) belongs to no run.
+    Without call logs the check is NOT CHECKED and does not pass."""
     problems: list[str] = []
     repo_runs = [r for r in runs if r.method in REPOSITORY_METHODS]
-    counted = 0
+    counted = failed_runs = 0
     for r in repo_runs:
         if not r.run_id:
             problems.append(f"{r.method}/{r.condition}/r{r.repeat}/{r.alert_id}: no run id")
         if r.predicted == PRED_FAILED:
-            continue  # a failed run may have made no model call; it is counted, not hidden
+            failed_runs += 1  # a failed run may have made no model call; it is counted, not hidden
+            continue
         counted += 1
         if not r.models_returned:
             problems.append(f"{r.method}/{r.condition}/r{r.repeat}/{r.alert_id}: no returned model id")
         if not r.has_context_path:
             problems.append(f"{r.method}/{r.condition}/r{r.repeat}/{r.alert_id}: no real context path")
-    logged = 0
-    if call_records is not None:
-        for i, rec in enumerate(call_records):
-            logged += 1
-            params = rec.get("params_sent")
-            usage = rec.get("usage") or {}
-            if not rec.get("model_returned"):
-                problems.append(f"call {i}: no returned model id")
-            if not rec.get("client_version"):
-                problems.append(f"call {i}: no client version")
-            if not isinstance(params, Mapping):
-                problems.append(f"call {i}: no parameters sent")
-            if "total_tokens" not in usage and "input_tokens" not in usage:
-                problems.append(f"call {i}: no tokens")
-            if not (rec.get("call_context") or {}).get("run_id"):
-                problems.append(f"call {i}: no run id")
-    return {"check": "instrument", "passed": not problems, "runs_checked": counted,
-            "calls_checked": logged, "problems": problems[:50], "problem_count": len(problems),
-            "on_fail": ON_FAIL["instrument"]}
+    logged = failed_calls = probes = 0
+    run_ids = {r.run_id for r in repo_runs if r.run_id}
+    for i, rec in enumerate(call_records or []):
+        if rec.get("phase") and not rec.get("run_id"):
+            probes += 1
+            continue
+        if rec.get("run_id") not in run_ids and run_ids and rec.get("run_id"):
+            continue  # a call of another run (single call, another batch): not part of this pilot
+        logged += 1
+        if not rec.get("run_id"):
+            problems.append(f"call {i}: no run id")
+        if not rec.get("client_version"):
+            problems.append(f"call {i}: no client version")
+        if not isinstance(rec.get("params_sent"), Mapping):
+            problems.append(f"call {i}: no parameters sent")
+        if rec.get("error"):
+            failed_calls += 1
+            continue
+        usage = rec.get("usage") or {}
+        if not rec.get("model_returned"):
+            problems.append(f"call {i}: no returned model id")
+        if not any(k in usage for k in ("total_tokens", "input_tokens", "output_tokens")):
+            problems.append(f"call {i}: no tokens")
+    checked = call_records is not None and logged > 0
+    return {"check": "instrument", "passed": checked and not problems,
+            "status": "checked" if checked else "NOT CHECKED: no call log records of the pilot runs",
+            "runs_checked": counted, "failed_runs_skipped": failed_runs, "calls_checked": logged,
+            "failed_calls": failed_calls, "preflight_probes_skipped": probes,
+            "problems": problems[:50], "problem_count": len(problems), "on_fail": ON_FAIL["instrument"]}
 
 
 def coverage(runs: Iterable[Run], family_of: Mapping[str, str], cfg: Mapping[str, Any]) -> dict[str, Any]:
@@ -195,11 +222,13 @@ def select_hard_condition(ix: Mapping, genuine: Sequence[str], test_manifest: Ma
     development alerts (mean of the repeats); a tie goes to function-only. Function-only
     is a candidate only if the data-flow path leaves the flagged method in at least 30%
     of the genuine test alerts."""
-    share = leaves_method_share(test_manifest) if test_manifest is not None else None
+    if test_manifest is None:
+        raise DataError("the 30% rule for function-only needs the OWASP test manifest (--test-manifest)")
+    share = leaves_method_share(test_manifest)
     allowed = cfg["freeze_checks"]["function_only_min_leaving_share"]
     candidates = {}
     for cond in HARD_CONDITIONS:
-        if cond == "function-only" and share is not None and (share["share"] is None or share["share"] < allowed):
+        if cond == "function-only" and (share["share"] is None or share["share"] < allowed - 1e-12):
             candidates[cond] = {"candidate": False, "why": f"data flow leaves the method in {share['share']} of genuine test alerts (< {allowed})"}
             continue
         wd = _mean_rate(ix, "prompt_only", cond, genuine, repeats)
@@ -228,6 +257,10 @@ def run_checks(
 ) -> dict[str, Any]:
     cfg = cfg or load_config()
     repeats = cfg["repeats"]
+    in_manifest = [r for r in runs if r.alert_id in manifest]
+    check_labels(in_manifest, manifest)
+    not_in_manifest = sorted({r.alert_id for r in runs} - set(manifest))
+    runs = in_manifest
     ix = index_runs(runs)
     family_of = {a: str(row.get("family", "unknown")) for a, row in manifest.items()}
     labels = {r.alert_id: r.label for r in runs}
@@ -240,11 +273,20 @@ def run_checks(
                 all(r in ix[(m, cond)].get(a, {}) for r in range(1, repeats + 1)) for a in dev
             ):
                 raise DataError(f"pilot is incomplete for {m}/{cond}: every development alert needs {repeats} repeats")
-    selection = select_hard_condition(ix, genuine, test_manifest, cfg, repeats) if hard_condition is None else {"selected": hard_condition, "given": True}
+    if hard_condition is None:
+        selection = select_hard_condition(ix, genuine, test_manifest, cfg, repeats)
+    elif test_manifest is None:
+        selection = {"selected": hard_condition, "given": True,
+                     "rule_30pct": "NOT CHECKED: no test manifest" if hard_condition == "function-only" else "not needed"}
+    else:
+        share = leaves_method_share(test_manifest)
+        if hard_condition == "function-only" and (share["share"] is None or share["share"] < cfg["freeze_checks"]["function_only_min_leaving_share"] - 1e-12):
+            raise DataError(f"function-only is not a candidate: the data flow leaves the method in {share['share']} of the genuine test alerts")
+        selection = {"selected": hard_condition, "given": True, "leaving_share": share}
     hard = selection["selected"]
     checks = [
-        instrument([r for r in runs if r.alert_id in manifest], call_records),
-        coverage([r for r in runs if r.alert_id in manifest], family_of, cfg),
+        instrument(runs, call_records),
+        coverage(runs, family_of, cfg),
         decided_share(ix, genuine, false_alarms, family_of, cfg, repeats),
         no_harm(ix, genuine, cfg, repeats),
     ]
@@ -256,8 +298,10 @@ def run_checks(
         "false_alarms": len(false_alarms),
         "hard_condition": selection,
         "checks": checks,
+        "runs_not_in_manifest": len(not_in_manifest),
+        "blocking_pass": bool(hard) and all(c["passed"] for c in checks if c["check"] != "room"),
         "all_pass": bool(hard) and all(c["passed"] for c in checks),
-        "note": "screens on development data, not tests; the room check never blocks the test runs",
+        "note": "screens on development data, not tests; the room check never blocks the test runs (exit code 0 when only room fails)",
     }
 
 
@@ -267,15 +311,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--manifest", type=Path, required=True, help="development manifest")
     ap.add_argument("--test-manifest", type=Path, help="OWASP test manifest (for the 30% rule)")
     ap.add_argument("--hard-condition", choices=HARD_CONDITIONS)
-    ap.add_argument("--call-logs", type=Path, help="directory of llm_calls_*.jsonl")
+    ap.add_argument("--call-logs", type=Path, required=True, help="directory of llm_calls_*.jsonl (the instrument check needs them)")
     ap.add_argument("--config", type=Path)
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args(argv)
     try:
         cfg = load_config(args.config) if args.config else load_config()
-        calls = None
-        if args.call_logs:
-            calls = [json.loads(line) for f in sorted(args.call_logs.glob("llm_calls_*.jsonl")) for line in f.read_text(encoding="utf-8").splitlines() if line.strip()]
+        calls = [json.loads(line) for f in sorted(args.call_logs.glob("llm_calls_*.jsonl")) for line in f.read_text(encoding="utf-8").splitlines() if line.strip()]
         report = run_checks(
             load_runs([args.results]), load_manifest(args.manifest),
             hard_condition=args.hard_condition,
@@ -290,7 +332,7 @@ def main(argv: list[str] | None = None) -> int:
     for c in report["checks"]:
         print(f"{'PASS' if c['passed'] else 'FAIL'}  {c['check']}" + ("" if c["passed"] else f"  -> {c['on_fail']}"))
     print(f"hard condition: {report['hard_condition'].get('selected')}")
-    return 0 if report["all_pass"] else 3
+    return 0 if report["blocking_pass"] else 3
 
 
 if __name__ == "__main__":

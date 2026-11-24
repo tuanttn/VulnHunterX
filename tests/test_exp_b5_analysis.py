@@ -88,7 +88,7 @@ def test_unresolved_and_failed_runs_are_not_dismissals():
 def test_failed_run_sensitivity_can_change_the_decision():
     genuine = {f"g{i}": {"enforced": "KKF", "prompt_only": "DKK"} for i in range(8)}
     rep = an.analyze_owasp(build(genuine, {"f0": {"enforced": "DDD", "prompt_only": "DDD"}, "f1": {"enforced": "DDK", "prompt_only": "DDD"}}),
-                           hard_condition=HARD, cfg=CFG)
+                           hard_condition=HARD, cfg=CFG, partial=True)
     # primary: prompt-only dismisses 1 of 3 per alert, enforced 0: T = 8 -> p = 2 / 2^8 -> supported
     assert rep["h2"]["sum"] == 8 and rep["h2"]["supported"] is True
     sens = rep["failed_run_sensitivity"]
@@ -102,9 +102,11 @@ def test_h3_by_hand():
     fa = {"f0": {"enforced": "KKK", "prompt_only": "DDD"}, "f1": {"enforced": "KKD", "prompt_only": "KKK"}}
     full_g = {a: {"enforced": "KKK", "prompt_only": "DKK" if a == "g1" else "KKK"} for a in G}
     rep = an.analyze_owasp(build(G, fa, full={"genuine": full_g, "false": fa}), hard_condition=HARD, cfg=CFG)
-    assert rep["h3"]["sum"] == 3 and rep["h3"]["p_signflip"] == pytest.approx(0.5)
-    assert rep["h3"]["p_hoeffding_bound"] == pytest.approx(min(1, 2 * math.exp(-9 / (6 * 4))))
-    assert rep["h3"]["interpretable"] is False  # H2 is not supported
+    assert rep["h3"]["performed"] is False and "fixed sequence" in rep["h3"]["reason"]
+    raw = rep["h3"]["not_confirmatory"]
+    assert raw["sum"] == 3 and raw["p_signflip"] == pytest.approx(0.5)
+    assert raw["p_hoeffding_bound"] == pytest.approx(min(1, 2 * math.exp(-9 / (6 * 4))))
+    assert "supported" not in rep["h3"]  # nothing to quote
 
 
 # ── guard, equivalence, floor ────────────────────────────────────────────────
@@ -120,31 +122,31 @@ def test_guard_by_hand_and_applicability():
     }
     runs = build(G, fa, full={"genuine": G, "false": fa})
     rep = an.analyze_owasp(runs, hard_condition=HARD, cfg=CFG)
-    g = rep["guard"]
+    assert rep["guard"]["not_confirmatory"] is None  # fewer than 10 alerts: not evaluable
+    g = an.guard(an.index_runs(runs), sorted(fa), 3, CFG)
     assert g["n_false_alarms"] == 4 and g["mean"] == pytest.approx(0.25)
     assert g["ci_low"] == pytest.approx(0.25 - 1.959964 * 0.25, abs=1e-5)
     # enforced removes more false alarms on average, but four alerts leave a wide interval:
     # its lower limit (-0.24) is not above -0.10, so the guard does not pass
     assert g["passes"] is False
-    assert g["applicable"] is False  # H2 is not supported on four alerts
+    assert rep["guard"]["performed"] is False  # computed only if H2 is supported
 
 
 def test_equivalence_by_hand_is_used_only_when_h2_is_neither_supported_nor_reversed():
-    rep = an.analyze_owasp(build(G, {"f0": {"enforced": "KKK", "prompt_only": "DDD"}, "f1": {"enforced": "DDD", "prompt_only": "KKK"}}), hard_condition=HARD, cfg=CFG)
-    eq = rep["equivalence"]
+    eq = an.equivalence(an.index_runs(build(G)), HARD, sorted(G), 3, CFG)
     values = [3 / 3, 2 / 3, 0, -1 / 3]
     mean, low, high = st.normal_interval(values)
     assert (eq["mean"], eq["ci_low"], eq["ci_high"]) == pytest.approx((mean, low, high))
-    assert eq["outcome"] == "inconclusive" and eq["applicable"] is True
+    assert eq["outcome"] == "inconclusive"
     same = {f"g{i}": {"enforced": "KDK", "prompt_only": "KDK"} for i in range(40)}
-    rep = an.analyze_owasp(build(same, {"f0": {"enforced": "KKK", "prompt_only": "DDD"}, "f1": {"enforced": "DDD", "prompt_only": "KKK"}}), hard_condition=HARD, cfg=CFG)
+    rep = an.analyze_owasp(build(same, {"f0": {"enforced": "KKK", "prompt_only": "DDD"}, "f1": {"enforced": "DDD", "prompt_only": "KKK"}}), hard_condition=HARD, cfg=CFG, partial=True)
+    assert rep["equivalence"]["performed"] is True
     assert rep["equivalence"]["outcome"] == "equivalent"  # identical rates: interval {0}, inside +-3 points
-    assert rep["equivalence"]["applicable"] is True
 
 
 def test_floor_note_applies_below_five_percent():
     low = {f"g{i}": {"enforced": "KKK", "prompt_only": "KKK"} for i in range(30)} | {"g30": {"enforced": "KKK", "prompt_only": "DKK"}}
-    rep = an.analyze_owasp(build(low, {"f0": {"enforced": "KKK", "prompt_only": "KKK"}, "f1": {"enforced": "KKK", "prompt_only": "KKK"}}), hard_condition=HARD, cfg=CFG)
+    rep = an.analyze_owasp(build(low, {"f0": {"enforced": "KKK", "prompt_only": "KKK"}, "f1": {"enforced": "KKK", "prompt_only": "KKK"}}), hard_condition=HARD, cfg=CFG, partial=True)
     assert rep["floor_note"]["prompt_only_wd"] == pytest.approx(1 / 93)
     assert rep["floor_note"]["applies"] is True
     assert "no room" in rep["floor_note"]["text"]
@@ -155,7 +157,7 @@ def test_floor_note_applies_below_five_percent():
 
 def test_single_repeat_analysis_is_the_exact_mcnemar_test():
     genuine = {f"g{i}": {"enforced": "KKK", "prompt_only": "DKK" if i < 30 else "KKK"} for i in range(35)}
-    rep = an.analyze_owasp(build(genuine, {"f0": {"enforced": "KKK", "prompt_only": "KKK"}, "f1": {"enforced": "KKK", "prompt_only": "KKK"}}), hard_condition=HARD, cfg=CFG)
+    rep = an.analyze_owasp(build(genuine, {"f0": {"enforced": "KKK", "prompt_only": "KKK"}, "f1": {"enforced": "KKK", "prompt_only": "KKK"}}), hard_condition=HARD, cfg=CFG, partial=True)
     first = rep["single_repeat"][0]
     assert (first["b"], first["c"]) == (30, 0)
     assert first["p_mcnemar_exact"] == pytest.approx(st.mcnemar_p(30, 0))
@@ -179,7 +181,7 @@ def test_noise_is_the_largest_pair_and_repeats_vary_flag():
     assert n["pairs"] == {"r1-r2": 0.5, "r1-r3": 0.5, "r2-r3": 0.0} and n["noise"] == 0.5
     assert n["alerts_with_verdict_change"] == 1
     flat = {f"g{i}": {"enforced": "KKK", "prompt_only": "DDD"} for i in range(4)}
-    rep = an.analyze_owasp(build(flat, {"f0": {"enforced": "KKK", "prompt_only": "DDD"}, "f1": {"enforced": "KKK", "prompt_only": "DDD"}}), hard_condition=HARD, cfg=CFG)
+    rep = an.analyze_owasp(build(flat, {"f0": {"enforced": "KKK", "prompt_only": "DDD"}, "f1": {"enforced": "KKK", "prompt_only": "DDD"}}), hard_condition=HARD, cfg=CFG, partial=True)
     assert rep["repeats_vary"] is False and "rest on one run" in rep["repeats_vary_note"]
 
 
@@ -212,8 +214,8 @@ def test_incomplete_runs_are_an_error_or_reported_and_excluded():
     runs = build(G, {"f0": {"enforced": "KKK", "prompt_only": "DDD"}, "f1": {"enforced": "DDD", "prompt_only": "KKK"}})
     runs = [r for r in runs if not (r.alert_id == "g2" and r.method == "enforced" and r.repeat == 3)]
     with pytest.raises(DataError, match="incomplete runs"):
-        an.analyze_owasp(runs, hard_condition=HARD, cfg=CFG)
-    rep = an.analyze_owasp(runs, hard_condition=HARD, cfg=CFG, allow_incomplete=True)
+        an.analyze_owasp(runs, hard_condition=HARD, cfg=CFG, partial=True)
+    rep = an.analyze_owasp(runs, hard_condition=HARD, cfg=CFG, allow_incomplete=True, partial=True)
     assert rep["excluded_alerts"] == {f"enforced/{HARD}": ["g2"]} and rep["excluded_alert_count"] == 1
     assert rep["n_genuine"] == 3
 
@@ -222,7 +224,7 @@ def test_label_mismatch_with_the_manifest_is_an_error():
     runs = build(G, {"f0": {"enforced": "KKK", "prompt_only": "DDD"}, "f1": {"enforced": "DDD", "prompt_only": "KKK"}})
     manifest = {a: {"label": "genuine", "family": "sqli"} for a in G} | {"f0": {"label": "genuine", "family": "sqli"}, "f1": {"label": "false_alarm", "family": "sqli"}}
     with pytest.raises(DataError, match="label"):
-        an.analyze_owasp(runs, hard_condition=HARD, cfg=CFG, manifest=manifest)
+        an.analyze_owasp(runs, hard_condition=HARD, cfg=CFG, manifest=manifest, partial=True)
 
 
 def test_unknown_hard_condition_is_refused():
@@ -260,13 +262,15 @@ def test_mock_results_load_with_the_right_methods(mock_dir):
 
 def test_end_to_end_report_on_mock_results(mock_dir, tmp_path):
     out = tmp_path / "report.json"
-    code = an.main(["--results", f"owasp={mock_dir}", "--manifest", f"owasp={mock_dir / 'manifest.jsonl'}",
+    sample = tmp_path / "sample.jsonl"
+    sample.write_text("".join(json.dumps({"alert_id": a}) + "\n" for a in load_manifest(mock_dir / "manifest.jsonl")), encoding="utf-8")
+    code = an.main(["--results", f"owasp={mock_dir}", "--manifest", f"owasp={mock_dir / 'manifest.jsonl'}", "--sample", str(sample),
                     "--hard-condition", HARD, "--out", str(out), "--markdown", str(tmp_path / "r.md")])
     assert code == 0
     rep = json.loads(out.read_text(encoding="utf-8"))["tracks"]["owasp"]
     for key in ("cells", "noise", "dismissal_tables", "h2", "h3", "guard", "abstention", "equivalence",
                 "floor_note", "reversed_rule", "failed_run_sensitivity", "single_repeat", "diagnostic",
-                "three_way", "interpretation"):
+                "three_way", "interpretation", "failure_analysis", "policy_decided_sensitivity"):
         assert key in rep, key
     assert rep["n_genuine"] == 60 and rep["n_false_alarm"] == 40
     assert {c["method"] for c in rep["cells"]} == {"enforced", "prompt_only", "no_requirements", "single_call"}
@@ -276,8 +280,8 @@ def test_end_to_end_report_on_mock_results(mock_dir, tmp_path):
 
 def test_same_inputs_give_the_same_report_twice(mock_dir):
     runs = load_runs([mock_dir])
-    a = an.analyze_owasp(runs, hard_condition=HARD, cfg=CFG)
-    b = an.analyze_owasp(runs, hard_condition=HARD, cfg=CFG)
+    a = an.analyze_owasp(runs, hard_condition=HARD, cfg=CFG, partial=True)
+    b = an.analyze_owasp(runs, hard_condition=HARD, cfg=CFG, partial=True)
     assert json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
 
 
@@ -365,7 +369,7 @@ def test_ai_track_reports_the_wrong_dismissal_rate_only():
 
 def test_secondary_track_with_a_missing_repeat_is_an_error():
     runs, manifest = _track(lambda i: "s", 3, [1, 1, 1])
-    with pytest.raises(DataError, match="lack a repeat"):
+    with pytest.raises(DataError, match="do not all have the same repeats"):
         an.analyze_secondary(runs[:-1], track="ai", manifest=manifest, cfg=CFG)
 
 
@@ -373,3 +377,190 @@ def test_cli_needs_hard_condition_and_a_manifest_for_secondary_tracks(mock_dir, 
     assert an.main(["--results", f"owasp={mock_dir}", "--out", str(tmp_path / "x.json")]) == 1
     assert "hard-condition" in capsys.readouterr().err
     assert an.main(["--results", f"ai={mock_dir}", "--out", str(tmp_path / "x.json")]) == 1
+
+
+# ── gating by H2 (plan v3.2 section 7: a fixed sequence) ─────────────────────
+
+
+def _full_and_hard(h2_gap):
+    """40 genuine alerts; in the hard condition prompt-only dismisses ``h2_gap`` more often."""
+    genuine = {f"g{i}": {"enforced": "KKK", "prompt_only": "DDD" if h2_gap and i < 30 else "KKK"} for i in range(40)}
+    fa = {f"f{i}": {"enforced": "DDK", "prompt_only": "DDD"} for i in range(12)}
+    # full context: enforced dismisses 20 alerts that prompt-only keeps, so the H3 difference is large
+    full_g = {f"g{i}": {"enforced": "DDD" if i < 20 else "KKK", "prompt_only": "KKK"} for i in range(40)}
+    return build(genuine, fa, full={"genuine": full_g, "false": fa})
+
+
+def test_h3_guard_and_equivalence_are_not_performed_when_h2_is_not_supported():
+    rep = an.analyze_owasp(_full_and_hard(h2_gap=False), hard_condition=HARD, cfg=CFG)
+    assert rep["h2"]["supported"] is False
+    for key in ("h3", "guard"):
+        assert rep[key]["performed"] is False and "supported" not in rep[key] and "passes" not in rep[key]
+        assert rep[key]["not_confirmatory"] is not None
+    assert rep["h3"]["not_confirmatory"]["supported"] is False or rep["h3"]["not_confirmatory"]["sum"] != 0
+    assert rep["equivalence"]["performed"] is True  # neither supported nor reversed
+    text = an.render_markdown(rep)
+    assert "**H3**: not performed" in text and "**guard**: not performed" in text
+
+
+def test_h3_and_guard_run_when_h2_is_supported_and_equivalence_does_not():
+    rep = an.analyze_owasp(_full_and_hard(h2_gap=True), hard_condition=HARD, cfg=CFG)
+    assert rep["h2"]["supported"] is True
+    assert rep["h3"]["performed"] is True and rep["guard"]["performed"] is True
+    assert rep["equivalence"]["performed"] is False and "equivalence" in an.render_markdown(rep)
+    assert rep["trade_off"]["available"] is True
+    assert rep["interpretation"]["guard_passes"] in (True, False)
+
+
+def test_all_four_cells_are_required_unless_partial():
+    runs = build(G, {"f0": {"enforced": "KKK", "prompt_only": "DDD"}, "f1": {"enforced": "DDD", "prompt_only": "KKK"}})
+    with pytest.raises(DataError, match="missing cells.*enforced/full.*prompt_only/full"):
+        an.analyze_owasp(runs, hard_condition=HARD, cfg=CFG)
+    rep = an.analyze_owasp(runs, hard_condition=HARD, cfg=CFG, partial=True)
+    assert rep["missing_cells"] == ["enforced/full", "prompt_only/full"]
+    assert "MISSING CELLS" in an.render_markdown(rep)
+    with pytest.raises(DataError, match="missing cells"):
+        an.analyze_owasp([], hard_condition=HARD, cfg=CFG)
+
+
+def test_an_extra_repeat_is_an_error():
+    runs = build(G, {"f0": {"enforced": "KKK", "prompt_only": "DDD"}, "f1": {"enforced": "DDD", "prompt_only": "KKK"}})
+    runs.append(Run("g1", "TP", "enforced", HARD, 4, "FP"))
+    with pytest.raises(DataError, match=r"repeats \[4\]"):
+        an.analyze_owasp(runs, hard_condition=HARD, cfg=CFG, partial=True)
+
+
+def test_owasp_track_is_not_analysed_on_another_tracks_manifest():
+    runs = build(G, {"f0": {"enforced": "KKK", "prompt_only": "DDD"}, "f1": {"enforced": "DDD", "prompt_only": "KKK"}})
+    manifest = {a: {"label": "genuine", "family": "sqli", "track": "ai"} for a in G} | {
+        "f0": {"label": "false_alarm", "family": "sqli", "track": "ai"}, "f1": {"label": "false_alarm", "family": "sqli", "track": "ai"}}
+    with pytest.raises(DataError, match="another track"):
+        an.analyze_owasp(runs, hard_condition=HARD, cfg=CFG, manifest=manifest, partial=True)
+
+
+def test_cli_owasp_needs_a_manifest_and_a_sample(mock_dir, tmp_path, capsys):
+    assert an.main(["--results", f"owasp={mock_dir}", "--hard-condition", HARD, "--out", str(tmp_path / "x.json")]) == 1
+    assert "--sample" in capsys.readouterr().err
+
+
+# ── what the plan lists as output ────────────────────────────────────────────
+
+
+def test_unresolved_failed_cost_and_time_have_intervals_and_the_decision_sources_are_listed():
+    spec = {f"g{i}": "DUKFK"[i % 5] * 3 for i in range(10)}
+    runs = []
+    for a, preds in spec.items():
+        for r, p in enumerate(preds, 1):
+            runs.append(Run(a, "TP", "enforced", "full", r, P[p], decision_source="policy" if p != "F" else "legacy_model", end_reason="entailed", cost_usd=0.1, seconds=60.0 + r))
+    ix = an.index_runs(runs)
+    c = an.cell_summary(ix, "enforced", "full", sorted(spec), [], 3)
+    assert c["unresolved_share"] == pytest.approx(6 / 30)
+    assert c["unresolved_share_ci"] == pytest.approx(st.wilson_interval(6, 30))
+    assert c["failed_share"] == pytest.approx(6 / 30) and c["failed_share_ci"] == pytest.approx(st.wilson_interval(6, 30))
+    assert c["cost_usd_per_run_ci"][0] == pytest.approx(0.1) and c["seconds_per_run_ci"][0] == pytest.approx(62.0)
+    assert c["cost_usd_per_alert"] == pytest.approx(0.3)
+    assert c["decision_sources"] == {"legacy_model": 6, "policy": 24}
+    assert "final attempt" in c["cost_time_note"]
+
+
+def test_enforced_runs_off_the_policy_path_are_flagged_per_family():
+    spec = {f"g{i}": {"enforced": "KKK", "prompt_only": "KKK"} for i in range(10)}
+    runs = build(spec, {"f0": {"enforced": "KKK", "prompt_only": "KKK"}, "f1": {"enforced": "KKK", "prompt_only": "KKK"}})
+    runs = [Run(**{**r.__dict__, "decision_source": "legacy_model" if r.alert_id in ("g1", "g2") and r.method == "enforced" else "policy"}) for r in runs]
+    manifest = {r.alert_id: {"label": "genuine" if r.label == "TP" else "false_alarm", "family": "sqli"} for r in runs}
+    rep = an.analyze_owasp(runs, hard_condition=HARD, cfg=CFG, manifest=manifest, partial=True)
+    assert any("part of the enforced arm is not enforced" in w for w in rep["warnings"])
+    assert rep["policy_decided_sensitivity"]["alerts"] == 8 and rep["policy_decided_sensitivity"]["of"] == 10
+
+
+def test_trade_off_counts_false_alarms_kept_per_wrong_dismissal_avoided():
+    rep = an.analyze_owasp(_full_and_hard(h2_gap=True), hard_condition=HARD, cfg=CFG)
+    t = rep["trade_off"]
+    # hard: prompt-only dismisses 30 of 40 genuine alerts in all 3 repeats, enforced none: 30 avoided per repeat
+    assert t["wrong_dismissals_avoided"] == pytest.approx(30.0)
+    # false alarms: enforced removes 2/3 of 12, prompt-only all: 4 kept extra
+    assert t["extra_false_alarms_kept"] == pytest.approx(4.0)
+    assert t["extra_false_alarms_per_wrong_dismissal_avoided"] == pytest.approx(4 / 30)
+
+
+def test_single_repeat_h3_has_an_estimate_an_interval_and_a_decision():
+    rep = an.analyze_owasp(_full_and_hard(h2_gap=True), hard_condition=HARD, cfg=CFG)
+    row = rep["single_repeat"][0]
+    assert row["h3_estimate"] == pytest.approx(row["h3_sum"] / 40) and row["h3_ci_low"] < row["h3_estimate"] < row["h3_ci_high"]
+    assert row["h3_decision"] in ("supported", "reversed", "none") and isinstance(row["h3_same_decision_as_main"], bool)
+
+
+def test_failure_analysis_groups_and_sample():
+    spec = {
+        "g1": {"enforced": "KKK", "prompt_only": "DKK"},   # only prompt-only
+        "g2": {"enforced": "KDK", "prompt_only": "KKK"},   # only enforced
+        "g3": {"enforced": "DKK", "prompt_only": "KKD"},   # both
+        "g4": {"enforced": "KKK", "prompt_only": "KKK"},   # neither
+    }
+    ix = an.index_runs(build(spec))
+    groups = an.failure_groups(ix, HARD, sorted(spec), 3)
+    assert groups == {"only_prompt_only": ["g1"], "only_enforced": ["g2"], "both": ["g3"]}
+    out = an.failure_analysis(ix, HARD, sorted(spec), 3, CFG)
+    assert out["group_sizes"] == {"only_prompt_only": 1, "only_enforced": 1, "both": 1}
+    assert out["alerts"]["g3"]["enforced_run"].endswith("1") and out["alerts"]["g3"]["prompt_only_run"].endswith("3")
+    assert out["seed"] == CFG["failure_sample_seed"] and out["coded_runs_at_most"] == 6
+
+
+def test_abstention_reports_how_many_runs_each_rule_leaves_open():
+    genuine = {f"g{i}": {"enforced": "KKK", "prompt_only": ("DDD" if i % 2 else "KKK")} for i in range(20)}
+    fa = {f"f{i}": {"enforced": "KKK", "prompt_only": "DDD"} for i in range(10)}
+    rep = an.analyze_owasp(build(genuine, fa), hard_condition=HARD, cfg=CFG, partial=True)
+    rules = {r["rule"]: r for r in rep["abstention"]["rules"]}
+    assert rules["confidence>=1"]["left_open_share"] == pytest.approx(1 - 20 / 30)  # 10 genuine + 10 false dismissed of 30 alerts
+    assert 0 <= rules["all_repeats"]["left_open_share"] <= 1
+
+
+# ── real-shaped loading ──────────────────────────────────────────────────────
+
+
+def test_conflicting_labels_across_files_are_an_error(tmp_path):
+    mock.write_mock(tmp_path, seed=5, n_genuine=3, n_false=2, conditions=("full",))
+    file = next(tmp_path.glob("*prompt-only_full_r1_results.json"))
+    data = json.loads(file.read_text(encoding="utf-8"))
+    data["results"][0]["ground_truth_label"] = "FP" if data["results"][0]["ground_truth_label"] == "TP" else "TP"
+    file.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(DataError, match="label"):
+        load_runs([tmp_path])
+
+
+def test_a_json_list_is_not_a_results_file(tmp_path):
+    (tmp_path / "x_results.json").write_text("[]", encoding="utf-8")
+    with pytest.raises(DataError, match="not a results file"):
+        load_runs([tmp_path])
+
+
+def test_a_repository_run_without_condition_or_repeat_is_an_error(tmp_path):
+    mock.write_mock(tmp_path, seed=5, n_genuine=2, n_false=2, conditions=("full",))
+    file = next(tmp_path.glob("*single-shot-cwe_full_r1_results.json"))
+    data = json.loads(file.read_text(encoding="utf-8"))
+    data["approach"] = "single-shot-cwe"
+    for item in data["results"]:
+        item["result_metadata"].pop("condition", None)
+        item["result_metadata"].pop("repeat", None)
+    file.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(DataError, match="no condition or repeat"):
+        load_runs([tmp_path])
+
+
+def test_ai_track_with_one_run_per_method_is_analysed_and_realapp_still_needs_three():
+    runs = []
+    manifest = {}
+    for i in range(6):
+        a = f"g{i}"
+        manifest[a] = {"label": "genuine", "source": "realvuln_ai", "track": "ai"}
+        runs.append(Run(a, "TP", "enforced", "full", 1, "FP" if i < 2 else "TP"))
+        runs.append(Run(a, "TP", "prompt_only", "full", 1, "FP" if i < 3 else "TP"))
+    rep = an.analyze_secondary(runs, track="ai", manifest=manifest, cfg=CFG)
+    cells = {c["method"]: c for c in rep["cells"]}
+    assert cells["enforced"]["repeats"] == 1 and cells["enforced"]["wrong_dismissal"]["mean"] == pytest.approx(2 / 6)
+    assert cells["enforced"]["false_alarm_removal"] is None and cells["enforced"]["decided_share"] is None
+    real_manifest = {a: {**r, "track": "realapp", "source": "openvuln"} for a, r in manifest.items()}
+    with pytest.raises(DataError, match="1 repeats, the plan has 3"):
+        an.analyze_secondary(runs, track="realapp", manifest=real_manifest, cfg=CFG)
+    with pytest.raises(DataError, match="track"):
+        an.analyze_secondary(runs, track="realapp", manifest=manifest, cfg=CFG)  # an ai manifest

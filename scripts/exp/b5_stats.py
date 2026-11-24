@@ -233,6 +233,14 @@ def _rates(
     return enforced, rules, rules[0]  # rules[0] = confidence >= 1 = the prompt-only variant
 
 
+def _dismissed_share(genuine: Sequence[Profile], false_alarms: Sequence[Profile], index: int, runs: int) -> float:
+    """Share of all runs (both labels) that a rule dismisses. What it does not dismiss is
+    left open for a person, whether the variant kept it, left it unresolved or fell below
+    the rule's confidence level."""
+    n = len(genuine) + len(false_alarms)
+    return sum(p[index] for p in [*genuine, *false_alarms]) / (n * runs) if n else 0.0
+
+
 def abstention_check(
     genuine: Sequence[Profile],
     false_alarms: Sequence[Profile],
@@ -281,10 +289,11 @@ def abstention_check(
         "seed": seed,
         "enforced": {"far": enforced[0], "wd": enforced[1]},
         "rules": [
-            {"rule": f"confidence>={k}", "far": x, "wd": y}
-            for k, (x, y) in zip(levels, rules[:n_levels], strict=True)
+            {"rule": f"confidence>={k}", "far": x, "wd": y, "left_open_share": 1.0 - _dismissed_share(genuine, false_alarms, i + 1, repeats)}
+            for i, (k, (x, y)) in enumerate(zip(levels, rules[:n_levels], strict=True))
         ]
-        + [{"rule": "all_repeats", "far": rules[-1][0], "wd": rules[-1][1]}],
+        + [{"rule": "all_repeats", "far": rules[-1][0], "wd": rules[-1][1],
+            "left_open_share": 1.0 - _dismissed_share(genuine, false_alarms, n_levels + 1, 1)}],
         "extrapolated": hull_value(lower_hull([(0.0, 0.0), *rules]), enforced[0]) is None,
     }
 
@@ -306,8 +315,11 @@ def draw_failure_sample(
     return out
 
 
-def krippendorff_alpha_nominal(pairs: Sequence[tuple[str, str]]) -> float:
-    """Krippendorff's alpha (nominal) for two coders who each coded every unit."""
+def krippendorff_alpha_nominal(pairs: Sequence[tuple[str, str]]) -> float | None:
+    """Krippendorff's alpha (nominal) for two coders who each coded every unit.
+
+    None when every coding is the same code: the expected disagreement is zero, alpha is
+    0/0 and the paper reports the raw agreement instead (``b7_labels`` does the same)."""
     if not pairs:
         raise ValueError("no coded units")
     o: Counter[tuple[str, str]] = Counter()
@@ -322,8 +334,8 @@ def krippendorff_alpha_nominal(pairs: Sequence[tuple[str, str]]) -> float:
         raise ValueError("need at least two codings")
     disagree = sum(v for (c, k), v in o.items() if c != k)
     expected = sum(n_c[c] * n_c[k] for c in n_c for k in n_c if c != k)
-    if expected == 0:  # every coding is the same code: agreement is total
-        return 1.0
+    if expected == 0:
+        return None
     return 1.0 - (n - 1) * disagree / expected
 
 

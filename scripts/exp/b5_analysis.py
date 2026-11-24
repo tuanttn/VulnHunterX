@@ -31,7 +31,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -99,6 +99,10 @@ def _one(ix: Index, method: str, cond: str, alert: str, r: int) -> int:
 # ── per cell summary ─────────────────────────────────────────────────────────
 
 
+def _mean_interval(values: Sequence[float]) -> tuple[float, float, float] | None:
+    return st.normal_interval(values) if len(values) >= 2 else None
+
+
 def _rate_block(k_by_repeat: Sequence[int], n: int) -> dict[str, Any]:
     rates = [k / n if n else float("nan") for k in k_by_repeat]
     mean = sum(rates) / len(rates)
@@ -131,10 +135,24 @@ def cell_summary(
     g_decided = sum(1 for x in g_runs if x.predicted in (PRED_KEEP, "FP"))
     g_dismissed = sum(1 for x in g_runs if x.dismissed)
     f_removed = sum(1 for a in false_alarms for r in reps if cell[a][r].dismissed)
+    unresolved_ci = st.wilson_interval(unresolved, total) if total else None
+    failed_ci = st.wilson_interval(failed, total) if total else None
+    cost_ci = _mean_interval([x.cost_usd for x in runs])
+    time_ci = _mean_interval([x.seconds for x in runs])
     return {
         "method": method,
         "condition": cond,
         "repeats": repeats,
+        "unresolved_share_ci": unresolved_ci,
+        "failed_share": failed / total if total else None,
+        "failed_share_ci": failed_ci,
+        "cost_usd_per_run_ci": cost_ci,
+        "seconds_per_run_ci": time_ci,
+        "cost_usd_per_alert": sum(x.cost_usd for x in runs) / len(all_alerts) if all_alerts else None,
+        "seconds_per_alert": sum(x.seconds for x in runs) / len(all_alerts) if all_alerts else None,
+        "cost_time_note": "final attempt of each run only; a retried first attempt is not in the checkpoint",
+        "decision_sources": dict(sorted(Counter(x.decision_source or "none" for x in runs).items())),
+        "end_reasons": dict(sorted(Counter(x.end_reason or "none" for x in runs).items())),
         "n_genuine": len(genuine),
         "n_false_alarm": len(false_alarms),
         "wrong_dismissal": _rate_block(wd_k, len(genuine)) if genuine else None,
@@ -248,9 +266,26 @@ def equivalence(ix: Index, hard: str, genuine: Sequence[str], repeats: int, cfg:
             "outcome": "equivalent" if (low > -m and high < m) else "inconclusive"}
 
 
-def single_repeats(ix: Index, hard: str, genuine: Sequence[str], repeats: int, cfg: Mapping[str, Any], main: Mapping[str, Any], has_full: bool) -> list[dict[str, Any]]:
+def _gated(performed: bool, reason: str, compute: Any, n: int, cfg: Mapping[str, Any]) -> dict[str, Any]:
+    """Run ``compute`` and report it as performed, or as not performed with the raw value
+    kept apart under ``not_confirmatory`` (plan v3.2 section 7: a fixed sequence)."""
+    if n < cfg["min_alerts_for_interval"]:
+        return {"performed": False, "reason": f"fewer than {cfg['min_alerts_for_interval']} alerts ({n})", "not_confirmatory": None}
+    try:
+        raw = compute()
+    except ValueError as exc:
+        return {"performed": False, "reason": f"not evaluable: {exc}", "not_confirmatory": None}
+    if performed:
+        return {"performed": True, **raw}
+    return {"performed": False, "reason": reason, "not_confirmatory": raw}
+
+
+def single_repeats(ix: Index, hard: str, genuine: Sequence[str], repeats: int, cfg: Mapping[str, Any], main: Mapping[str, Any], has_full: bool, main_h3: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
     out = []
     main_label = "supported" if main["supported"] else ("reversed" if main["reversed"] else "none")
+    h3_label = None
+    if main_h3 is not None:
+        h3_label = "supported" if main_h3["supported"] else ("reversed" if main_h3["reversed"] else "none")
     for r in range(1, repeats + 1):
         po = [_one(ix, "prompt_only", hard, a, r) for a in genuine]
         en = [_one(ix, "enforced", hard, a, r) for a in genuine]
@@ -268,8 +303,17 @@ def single_repeats(ix: Index, hard: str, genuine: Sequence[str], repeats: int, c
                 - (_one(ix, "prompt_only", "full", a, r) - _one(ix, "enforced", "full", a, r))
                 for a in genuine
             ]
-            row["h3_sum"] = sum(d3)
-            row["h3_p_signflip"] = st.signflip_p(st.signflip_counts(d3), sum(d3))
+            t3 = sum(d3)
+            p3 = st.signflip_p(st.signflip_counts(d3), t3)
+            row["h3_sum"] = t3
+            row["h3_p_signflip"] = p3
+            row["h3_estimate"] = t3 / len(d3) if d3 else None
+            if len(d3) >= 2:
+                _, lo3, hi3 = st.normal_interval(d3, cfg["z95"])
+                row["h3_ci_low"], row["h3_ci_high"] = lo3, hi3
+            lab3 = "supported" if (p3 < cfg["alpha"] and t3 > 0) else ("reversed" if (p3 < cfg["alpha"] and t3 < 0) else "none")
+            row["h3_decision"] = lab3
+            row["h3_same_decision_as_main"] = None if h3_label is None else lab3 == h3_label
         out.append(row)
     return out
 
@@ -345,6 +389,63 @@ def three_way(ix: Index, hard: str, genuine: Sequence[str], false_alarms: Sequen
             "note": "descriptive, with intervals; separates giving the requirements from enforcing them"}
 
 
+def failure_groups(ix: Index, hard: str, genuine: Sequence[str], repeats: int) -> dict[str, list[str]]:
+    """Genuine alerts, hard condition, by which variant dismisses them in at least one of
+    the repeats (plan v3.2 section 8)."""
+    groups: dict[str, list[str]] = {"only_prompt_only": [], "only_enforced": [], "both": []}
+    for a in genuine:
+        e = _count(ix, "enforced", hard, a, repeats) > 0
+        p = _count(ix, "prompt_only", hard, a, repeats) > 0
+        if e and p:
+            groups["both"].append(a)
+        elif p:
+            groups["only_prompt_only"].append(a)
+        elif e:
+            groups["only_enforced"].append(a)
+    return groups
+
+
+def first_dismissing_run(ix: Index, method: str, cond: str, alert: str, repeats: int) -> str | None:
+    cell = ix[(method, cond)][alert]
+    for r in range(1, repeats + 1):
+        if cell[r].dismissed:
+            return cell[r].run_id or None
+    return None
+
+
+def failure_analysis(ix: Index, hard: str, genuine: Sequence[str], repeats: int, cfg: Mapping[str, Any]) -> dict[str, Any]:
+    groups = failure_groups(ix, hard, genuine, repeats)
+    sample = st.draw_failure_sample(groups, cfg["failure_per_group"], cfg["failure_sample_seed"])
+    runs = {}
+    for group, ids in sample.items():
+        for a in ids:
+            runs[a] = {
+                "group": group,
+                "enforced_dismissals": _count(ix, "enforced", hard, a, repeats),
+                "prompt_only_dismissals": _count(ix, "prompt_only", hard, a, repeats),
+                "enforced_run": first_dismissing_run(ix, "enforced", hard, a, repeats),
+                "prompt_only_run": first_dismissing_run(ix, "prompt_only", hard, a, repeats),
+            }
+    return {"group_sizes": {k: len(v) for k, v in groups.items()}, "sample": sample,
+            "seed": cfg["failure_sample_seed"], "per_group": cfg["failure_per_group"], "alerts": runs,
+            "coded_runs_at_most": 2 * sum(len(v) for v in sample.values()),
+            "alpha_note": f"alpha below {cfg['krippendorff_tentative_below']} (or undefined) means the distribution of causes is tentative"}
+
+
+def trade_off(h2b: Mapping[str, Any], cells: Sequence[Mapping[str, Any]], hard: str, repeats: int) -> dict[str, Any]:
+    """Extra false alarms kept for each wrong dismissal avoided (plan v3.1 section 3.4),
+    in the hard condition. Descriptive."""
+    by = {(c["method"], c["condition"]): c for c in cells}
+    e, p = by.get(("enforced", hard)), by.get(("prompt_only", hard))
+    if not e or not p or not e["false_alarm_removal"] or not p["false_alarm_removal"]:
+        return {"available": False}
+    avoided = h2b["sum"] / repeats  # wrong dismissals avoided, summed over the alerts, per repeat
+    extra = (p["false_alarm_removal"]["mean"] - e["false_alarm_removal"]["mean"]) * e["n_false_alarm"]
+    return {"available": True, "wrong_dismissals_avoided": avoided, "extra_false_alarms_kept": extra,
+            "extra_false_alarms_per_wrong_dismissal_avoided": extra / avoided if avoided > 0 else None,
+            "note": "descriptive; hard condition, mean of the repeats"}
+
+
 # ── OWASP track ──────────────────────────────────────────────────────────────
 
 
@@ -374,6 +475,7 @@ def analyze_owasp(
     manifest: Mapping[str, Mapping[str, Any]] | None = None,
     sample: Sequence[str] | None = None,
     allow_incomplete: bool = False,
+    partial: bool = False,
 ) -> dict[str, Any]:
     cfg = cfg or load_config()
     if hard_condition not in HARD_CONDITIONS:
@@ -381,10 +483,23 @@ def analyze_owasp(
     repeats = cfg["repeats"]
     if manifest is not None:
         check_labels(runs, manifest)
+        wrong_track = sorted(a for a, r in manifest.items() if r.get("track") in ("dev", "ai", "realapp"))
+        if wrong_track:
+            raise DataError(f"the manifest has {len(wrong_track)} alerts of another track (first {wrong_track[:3]}); the OWASP track is analysed on its own")
     genuine, false_alarms = select_alerts(runs, manifest, sample)
     ix = index_runs(runs)
 
-    needed = [(m, c) for m in ("enforced", "prompt_only") for c in ("full", hard_condition) if (m, c) in ix]
+    required = [(m, c) for m in ("enforced", "prompt_only") for c in ("full", hard_condition)]
+    missing_cells = [f"{m}/{c}" for (m, c) in required if (m, c) not in ix]
+    if missing_cells and not partial:
+        raise DataError(f"missing cells for the OWASP analysis: {', '.join(missing_cells)} (pass --partial to analyse what exists)")
+    for (m, c) in required:
+        for alert, cell in ix.get((m, c), {}).items():
+            extra = sorted(set(cell) - set(range(1, repeats + 1)))
+            if extra:
+                raise DataError(f"{m}/{c}: {alert} has repeats {extra} outside 1..{repeats}")
+
+    needed = [(m, c) for (m, c) in required if (m, c) in ix]
     excluded: dict[str, list[str]] = {}
     keep = set(genuine) | set(false_alarms)
     for m, c in needed:
@@ -404,15 +519,17 @@ def analyze_owasp(
         "repeats": repeats,
         "n_genuine": len(genuine),
         "n_false_alarm": len(false_alarms),
+        "missing_cells": missing_cells,
         "excluded_alerts": {k: v for k, v in excluded.items()},
         "excluded_alert_count": len(lacking),
         "alpha": cfg["alpha"],
+        "warnings": [],
+        "notes": ["the Hoeffding bound assumes independent runs; the sign-flip test decides, both are reported"],
     }
     have = lambda m, c: (m, c) in ix  # noqa: E731
     both_hard = have("enforced", hard_condition) and have("prompt_only", hard_condition)
     both_full = have("enforced", "full") and have("prompt_only", "full")
 
-    # rates per method and condition
     table = []
     for (m, c) in sorted(ix):
         reps = _repeats_of(ix, m, c, repeats)
@@ -421,11 +538,10 @@ def analyze_owasp(
             continue
         table.append(cell_summary(ix, m, c, genuine, false_alarms, reps))
     report["cells"] = table
-    report["noise"] = {
-        f"{m}/{c}": noise(ix, m, c, genuine, [*genuine, *false_alarms], repeats)
-        for (m, c) in sorted(ix)
-        if m in ("enforced", "prompt_only") and _complete(ix, m, c, (genuine or false_alarms)[0], repeats)
-    }
+    if manifest is not None:
+        report["warnings"] += _policy_coverage_warnings(ix, manifest, [*genuine, *false_alarms], repeats, cfg)
+    complete_cells = [(m, c) for (m, c) in sorted(ix) if m in ("enforced", "prompt_only") and genuine and _complete(ix, m, c, genuine[0], repeats)]
+    report["noise"] = {f"{m}/{c}": noise(ix, m, c, genuine, [*genuine, *false_alarms], repeats) for (m, c) in complete_cells}
     report["repeats_vary"] = any(v["alerts_with_verdict_change"] > 0 for v in report["noise"].values())
     report["repeats_vary_note"] = (
         "" if report["repeats_vary"]
@@ -436,24 +552,38 @@ def analyze_owasp(
         for c in ("full", hard_condition)
         if have("enforced", c) and have("prompt_only", c)
     }
-
-    if both_hard and len(genuine) >= 2:
-        main = h2(ix, hard_condition, genuine, repeats, cfg)
-        report["h2"] = main
+    n_g, n_f = len(genuine), len(false_alarms)
+    h2raw = h3raw = None
+    if both_hard and n_g >= 2:
+        h2raw = h2(ix, hard_condition, genuine, repeats, cfg)
+        report["h2"] = h2raw
+        alt = h2(ix, hard_condition, genuine, repeats, cfg, failed_as_dismissal=True)
         report["failed_run_sensitivity"] = {
             "rule": "every failed enforced run on a genuine alert counted as a dismissal",
-            "h2": (alt := h2(ix, hard_condition, genuine, repeats, cfg, failed_as_dismissal=True)),
-            "decision_changes": (main["supported"], main["reversed"]) != (alt["supported"], alt["reversed"]),
+            "h2": alt,
+            "decision_changes": (h2raw["supported"], h2raw["reversed"]) != (alt["supported"], alt["reversed"]),
         }
+        policy_only = [a for a in genuine if all(ix[("enforced", hard_condition)][a][r].decision_source == "policy" for r in range(1, repeats + 1))]
+        report["policy_decided_sensitivity"] = (
+            {"alerts": len(policy_only), "of": n_g, "h2": h2(ix, hard_condition, policy_only, repeats, cfg)}
+            if len(policy_only) >= 2 else {"alerts": len(policy_only), "of": n_g, "h2": None}
+        )
         report["floor_note"] = _floor(ix, hard_condition, genuine, repeats, cfg)
-        report["equivalence"] = equivalence(ix, hard_condition, genuine, repeats, cfg)
-        report["equivalence"]["applicable"] = not (main["supported"] or main["reversed"])
         report["reversed_rule"] = {
-            "reversed": main["reversed"],
-            "statement": "enforcement harms in this condition; C2 is not claimed" if main["reversed"] else "",
+            "reversed": h2raw["reversed"],
+            "statement": "enforcement harms in this condition; C2 is not claimed" if h2raw["reversed"] else "",
         }
-        report["single_repeat"] = single_repeats(ix, hard_condition, genuine, repeats, cfg, main, both_full)
+        report["equivalence"] = _gated(
+            not (h2raw["supported"] or h2raw["reversed"]),
+            "used only when H2 is neither supported nor reversed",
+            lambda: equivalence(ix, hard_condition, genuine, repeats, cfg),
+            n_g, cfg,
+        )
+        if both_full:
+            h3raw = h3(ix, hard_condition, genuine, repeats, cfg)
+        report["single_repeat"] = single_repeats(ix, hard_condition, genuine, repeats, cfg, h2raw, both_full, h3raw)
         report["diagnostic"] = diagnostic(ix, hard_condition, [*genuine, *false_alarms], repeats)
+        report["failure_analysis"] = failure_analysis(ix, hard_condition, genuine, repeats, cfg)
         if false_alarms:
             profiles_g = [_profile(ix, hard_condition, a, repeats, cfg) for a in genuine]
             profiles_f = [_profile(ix, hard_condition, a, repeats, cfg) for a in false_alarms]
@@ -461,29 +591,63 @@ def analyze_owasp(
                 profiles_g, profiles_f, repeats=repeats, levels=cfg["confidence_levels"],
                 resamples=cfg["bootstrap_resamples"], seed=cfg["bootstrap_seed"], alpha=cfg["alpha"],
             )
-        report["three_way"] = three_way(ix, hard_condition, genuine, false_alarms, repeats, cfg) if false_alarms else None
-    if both_full and len(false_alarms) >= 2:
-        report["guard"] = guard(ix, false_alarms, repeats, cfg)
-        report["guard"]["applicable"] = bool(report.get("h2", {}).get("supported"))
-    if both_hard and both_full and len(genuine) >= 2:
-        report["h3"] = h3(ix, hard_condition, genuine, repeats, cfg)
+            try:
+                report["three_way"] = three_way(ix, hard_condition, genuine, false_alarms, repeats, cfg) if n_f >= cfg["min_alerts_for_interval"] else {"performed": False, "reason": "too few false alarms for intervals"}
+            except ValueError as exc:
+                report["three_way"] = {"performed": False, "reason": str(exc)}
+        if h2raw["supported"]:
+            report["trade_off"] = trade_off(h2raw, table, hard_condition, repeats)
+    if both_full and n_f >= 2:
+        report["guard"] = _gated(
+            bool(h2raw and h2raw["supported"]),
+            "computed only if H2 is supported",
+            lambda: guard(ix, false_alarms, repeats, cfg),
+            n_f, cfg,
+        )
+    if h3raw is not None:
+        report["h3"] = (
+            {"performed": True, **h3raw}
+            if h2raw and h2raw["supported"]
+            else {"performed": False, "reason": "H2 is not supported: H3 is tested only after H2 (fixed sequence, family level 0.05)", "not_confirmatory": h3raw}
+        )
 
     abst = report.get("abstention")
-    h2b = report.get("h2")
-    if h2b is not None:
+    if h2raw is not None:
+        guard_block = report.get("guard", {})
         report["interpretation"] = {
-            "h2_supported": h2b["supported"],
+            "h2_supported": h2raw["supported"],
             "abstention_passes": bool(abst and abst["passes"]),
-            "guard_passes": (report["guard"]["passes"] if "guard" in report and h2b["supported"] else None),
-            "h3_interpretable": bool(h2b["supported"] and abst and abst["passes"]),
-            "claim_with_trade_off": bool(
-                h2b["supported"] and "guard" in report and not report["guard"]["passes"]
-            ),
+            "guard_passes": guard_block.get("passes") if guard_block.get("performed") else None,
+            "h3_interpretable": bool(h2raw["supported"] and abst and abst["passes"]),
+            "claim_with_trade_off": bool(guard_block.get("performed") and not guard_block.get("passes")),
             "tests_rest_on_one_run": not report["repeats_vary"],
         }
-        if "h3" in report:
+        if report.get("h3", {}).get("performed"):
             report["h3"]["interpretable"] = report["interpretation"]["h3_interpretable"]
     return report
+
+
+def _policy_coverage_warnings(ix: Index, manifest: Mapping[str, Mapping[str, Any]], alerts: Sequence[str], repeats: int, cfg: Mapping[str, Any]) -> list[str]:
+    """The enforced arm is route=auto: a run that does not end on the policy path is not
+    enforced. Say so when a family falls under the coverage the freeze check asks for."""
+    warnings = []
+    need = cfg["freeze_checks"]["coverage_min"]
+    for (m, c), cell in sorted(ix.items()):
+        if m != "enforced":
+            continue
+        per: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+        for a in alerts:
+            if a not in cell:
+                continue
+            fam = str(manifest.get(a, {}).get("family", "unknown"))
+            for r in range(1, repeats + 1):
+                if r in cell[a]:
+                    per[fam][1] += 1
+                    per[fam][0] += cell[a][r].decision_source == "policy"
+        for fam, (k, n) in sorted(per.items()):
+            if n and k / n < need - 1e-12:
+                warnings.append(f"enforced/{c}: only {k}/{n} runs of family {fam} ended on the policy path (< {need:.0%}); part of the enforced arm is not enforced")
+    return warnings
 
 
 def _profile(ix: Index, cond: str, alert: str, repeats: int, cfg: Mapping[str, Any]) -> st.Profile:
@@ -500,6 +664,16 @@ def _floor(ix: Index, cond: str, genuine: Sequence[str], repeats: int, cfg: Mapp
 # ── other tracks ─────────────────────────────────────────────────────────────
 
 
+def _uniform_repeats(cell: Mapping[str, Mapping[int, Run]], alerts: Sequence[str], where: str) -> int:
+    sets = {tuple(sorted(cell[a])) for a in alerts if a in cell}
+    if len(sets) != 1:
+        raise DataError(f"{where}: alerts do not all have the same repeats ({sorted(sets)[:3]})")
+    reps = next(iter(sets))
+    if reps != tuple(range(1, len(reps) + 1)):
+        raise DataError(f"{where}: repeats are not 1..n ({reps})")
+    return len(reps)
+
+
 def analyze_secondary(
     runs: Sequence[Run],
     *,
@@ -508,12 +682,16 @@ def analyze_secondary(
     cfg: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Real-application and AI tracks: rates with Wilson intervals, split by source,
-    no p-values. The AI track reports the wrong-dismissal rate (and the unresolved share)
-    only."""
+    no p-values. The AI track reports the wrong-dismissal rate (one run per method, plan
+    v3.3 section 5.3); the real-application track three repeats of the enforced and
+    prompt-only variants."""
     cfg = cfg or load_config()
     if track not in ("realapp", "ai"):
         raise DataError(f"track {track!r} is not realapp or ai")
     check_labels(runs, manifest)
+    foreign = sorted({str(r.get("track")) for r in manifest.values() if r.get("track") not in (None, track)})
+    if foreign:
+        raise DataError(f"the manifest has rows of track {foreign}; the {track} track is analysed on its own")
     ix = index_runs(runs)
     by_source: dict[str, list[str]] = defaultdict(list)
     for a in sorted({r.alert_id for r in runs}):
@@ -521,20 +699,19 @@ def analyze_secondary(
     out: dict[str, Any] = {"track": track, "pooled": False, "cells": [], "alerts_by_source": {k: len(v) for k, v in by_source.items()}}
     for (m, c) in sorted(ix):
         cell = ix[(m, c)]
-        reps = _repeats_of(ix, m, c, cfg["repeats"])
+        reps = _uniform_repeats(cell, sorted(cell), f"{track}/{m}/{c}")
+        if track == "realapp" and m in ("enforced", "prompt_only") and reps != cfg["repeats"]:
+            raise DataError(f"{track}/{m}/{c}: {reps} repeats, the plan has {cfg['repeats']}")
         for source, alerts in sorted(by_source.items()):
             present = [a for a in alerts if a in cell]
-            incomplete = [a for a in present if not all(r in cell[a] for r in range(1, reps + 1))]
-            if incomplete:
-                raise DataError(f"{track}/{m}/{c}/{source}: {len(incomplete)} alerts lack a repeat (first {incomplete[:3]})")
             if not present:
                 continue
             genuine = [a for a in present if cell[a][1].label == "TP"]
             false_alarms = [a for a in present if cell[a][1].label == "FP"]
             summary = cell_summary(ix, m, c, genuine, false_alarms, reps)
             summary["source"] = source
-            if track == "ai":
-                for key in ("false_alarm_removal", "wrong_dismissals_per_100_removed"):
+            if track == "ai":  # wrong-dismissal rate only; counts of unresolved and failed runs stay for transparency
+                for key in ("false_alarm_removal", "wrong_dismissals_per_100_removed", "decided_share", "left_for_review", "left_for_review_incl_failed", "wd_among_decided"):
                     summary[key] = None
             out["cells"].append(summary)
     return out
@@ -549,23 +726,33 @@ def _pct(x: float | None) -> str:
 
 def render_markdown(report: Mapping[str, Any]) -> str:
     lines = [f"# Analysis: track {report.get('track', '?')}", ""]
+    if report.get("missing_cells"):
+        lines.append(f"**MISSING CELLS (partial analysis): {', '.join(report['missing_cells'])}**\n")
     if report.get("excluded_alert_count"):
         lines.append(f"Excluded alerts (incomplete runs): {report['excluded_alert_count']} — listed in the JSON report.\n")
+    for w in report.get("warnings", []):
+        lines.append(f"**WARNING**: {w}")
     lines += ["| method | condition | WD (mean, 95% CI) | FAR | unresolved | failed runs |", "| --- | --- | --- | --- | --- | --- |"]
     for c in report.get("cells", []):
         wd, far = c["wrong_dismissal"], c["false_alarm_removal"]
         w = f"{_pct(wd['mean'])} ({_pct(wd['ci_low'])}–{_pct(wd['ci_high'])})" if wd else "n/a"
         f = f"{_pct(far['mean'])} ({_pct(far['ci_low'])}–{_pct(far['ci_high'])})" if far else "n/a"
-        lines.append(f"| {c['method']}{'/' + c['source'] if 'source' in c else ''} | {c['condition']} | {w} | {f} | {_pct(c['unresolved_share'])} | {c['failed_runs']} |")
-    for key in ("h2", "h3"):
+        ci = c.get("unresolved_share_ci")
+        u = f"{_pct(c['unresolved_share'])}" + (f" ({_pct(ci[0])}–{_pct(ci[1])})" if ci else "")
+        lines.append(f"| {c['method']}{'/' + c['source'] if 'source' in c else ''} | {c['condition']} | {w} | {f} | {u} | {c['failed_runs']} |")
+    b = report.get("h2")
+    if b:
+        lines += ["", f"**H2**: sum {b['sum']}, sign-flip p = {b['p_signflip']:.4g}, Hoeffding bound {b['p_hoeffding_bound']:.4g}, supported={b['supported']}, reversed={b['reversed']}"]
+    for key, label in (("h3", "H3"), ("guard", "guard"), ("equivalence", "equivalence")):
         b = report.get(key)
-        if b:
-            lines += ["", f"**{key.upper()}**: sum {b['sum']}, sign-flip p = {b['p_signflip']:.4g}, Hoeffding bound {b['p_hoeffding_bound']:.4g}, "
-                      f"supported={b['supported']}, reversed={b['reversed']}" + (f", interpretable={b['interpretable']}" if "interpretable" in b else "")]
-    for key in ("guard", "equivalence"):
-        b = report.get(key)
-        if b:
-            lines.append(f"**{key}**: mean {b['mean']:+.4f} ({b['ci_low']:+.4f} .. {b['ci_high']:+.4f})" + (f", passes={b['passes']}" if "passes" in b else f", {b['outcome']}"))
+        if not b:
+            continue
+        if not b.get("performed"):
+            lines.append(f"**{label}**: not performed ({b.get('reason', '')})")
+        elif key == "h3":
+            lines.append(f"**H3**: sum {b['sum']}, sign-flip p = {b['p_signflip']:.4g}, Hoeffding bound {b['p_hoeffding_bound']:.4g}, supported={b['supported']}, reversed={b['reversed']}, interpretable={b.get('interpretable')}")
+        else:
+            lines.append(f"**{label}**: mean {b['mean']:+.4f} ({b['ci_low']:+.4f} .. {b['ci_high']:+.4f})" + (f", passes={b['passes']}" if "passes" in b else f", {b['outcome']}"))
     a = report.get("abstention")
     if a:
         lines.append(f"**abstention**: statistic {a['statistic']:+.4f} ({a['ci_low']:+.4f} .. {a['ci_high']:+.4f}), passes={a['passes']}, redraws={a['redraws']}")
@@ -573,6 +760,8 @@ def render_markdown(report: Mapping[str, Any]) -> str:
         lines.append("**floor note**: " + report["floor_note"]["text"])
     if report.get("repeats_vary_note"):
         lines.append("**repeats**: " + report["repeats_vary_note"])
+    for note in report.get("notes", []):
+        lines.append(f"*{note}*")
     return "\n".join(lines) + "\n"
 
 
@@ -599,6 +788,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", type=Path, required=True, help="JSON report")
     ap.add_argument("--markdown", type=Path)
     ap.add_argument("--allow-incomplete", action="store_true")
+    ap.add_argument("--partial", action="store_true", help="analyse the OWASP cells that exist (the report says which are missing)")
+    ap.add_argument("--freeze", type=Path, help="freeze.sha256: check the config, the hard condition and the model IDs against it")
     args = ap.parse_args(argv)
     try:
         cfg = load_config(args.config)
@@ -611,8 +802,14 @@ def main(argv: list[str] | None = None) -> int:
             if track == "owasp":
                 if not args.hard_condition:
                     raise DataError("--hard-condition is required for the owasp track")
-                sample = load_sample(args.sample) if args.sample else None
-                rep = analyze_owasp(runs, hard_condition=args.hard_condition, cfg=cfg, manifest=manifest, sample=sample, allow_incomplete=args.allow_incomplete)
+                if manifest is None or not args.sample:
+                    raise DataError("the owasp track needs --manifest owasp=FILE and --sample FILE: without them every alert in the directory would be analysed")
+                sample = load_sample(args.sample)
+                rep = analyze_owasp(runs, hard_condition=args.hard_condition, cfg=cfg, manifest=manifest, sample=sample, allow_incomplete=args.allow_incomplete, partial=args.partial)
+                if args.freeze:
+                    from scripts.exp.freeze import check_run_against_freeze
+
+                    rep["freeze_check"] = check_run_against_freeze(args.freeze, config_path=args.config, hard_condition=args.hard_condition, runs=runs)
             elif track in ("realapp", "ai"):
                 if manifest is None:
                     raise DataError(f"--manifest {track}=FILE is required")
