@@ -1,0 +1,26 @@
+{
+  "_comment": "Constants of the analysis script (B5). Hashed into freeze.sha256: nothing here changes after the freeze. Every value is a rule of plan v3.3 / v3.2 section 7 / v3.1 section 2, except the three seeds, which Khoa chose on day 8 (config.md: choose one number, write it here, freeze it).",
+  "alpha": 0.05,
+  "z95": 1.959963984540054,
+  "repeats": 3,
+  "guard_margin": 0.10,
+  "equivalence_margin": 0.03,
+  "floor": 0.05,
+  "bootstrap_resamples": 10000,
+  "bootstrap_seed": 20261126,
+  "sample_seed": 20261201,
+  "failure_sample_seed": 20261208,
+  "failure_per_group": 20,
+  "krippendorff_tentative_below": 0.667,
+  "confidence_levels": [1, 2, 3, 4, 5],
+  "freeze_checks": {
+    "coverage_min": 0.90,
+    "decided_share_min": 0.70,
+    "decided_far_ratio_min": 0.5,
+    "no_harm_max_excess": 0.03,
+    "room_min": 0.08,
+    "pooled_when_false_alarms_below": 20,
+    "function_only_min_leaving_share": 0.30
+  },
+  "owasp_sample_min_genuine": 300
+}
