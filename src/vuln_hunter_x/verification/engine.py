@@ -1783,6 +1783,14 @@ class VerificationEngine:
         # that repository (never the enclosing project) and are off in the
         # function-only scope, where nothing outside the method may be read.
         signal_root = self._repo_signal_root(finding) if scoped is None else None
+        # Outside the experiment a finding may come from a checkout that is not under
+        # repos_dir; keep the old root guess there. Required-context runs never get
+        # here without the repository, and function scope never reads signals.
+        guess_root = (
+            scoped is None
+            and signal_root is None
+            and not getattr(self.config.verification, "require_repo_context", False)
+        )
 
         # Framework signal (P2.1): tell the verifier the repo's actual web
         # framework so it reasons about THIS one instead of guessing (the dvpwa
@@ -1791,7 +1799,7 @@ class VerificationEngine:
         try:
             frameworks = (
                 detect_frameworks_for(finding.file, finding.lang, repo_root=signal_root)
-                if signal_root is not None
+                if signal_root is not None or guess_root
                 else ()
             )
         except Exception:  # never let a context signal break verification
@@ -1816,7 +1824,7 @@ class VerificationEngine:
                     finding.lang,
                     repo_root=signal_root,
                 )
-                if signal_root is not None
+                if signal_root is not None or guess_root
                 else False
             )
         except Exception:

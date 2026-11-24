@@ -363,3 +363,40 @@ def test_enforced_rejects_the_comment_and_prompt_only_follows_the_model(mock_com
     ]
     assert prompt_only.predicted_label == "FP"  # the model's verdict, no evidence check
     assert prompt_only.result_metadata["policy_decision"]["diagnostic_with_admissibility"] != "False Positive"
+
+
+# ---- input guards ----
+
+
+@pytest.mark.parametrize("suffix", ["", "-", "mc", "--", "-a/b", "-a" + chr(92) + "b"])
+def test_suffix_must_start_with_a_dash_and_name_the_copy(tmp_path, suffix):
+    world, manifest = _setup(tmp_path)
+    before = tree_hash(world.repos / "java" / w.REPO)
+    with pytest.raises(mc.CopyError, match="suffix"):
+        _run(tmp_path, world, manifest, suffix=suffix, force=True)
+    assert tree_hash(world.repos / "java" / w.REPO) == before  # the source copy survives
+
+
+@pytest.mark.parametrize(
+    "copy, file",
+    [
+        ("../elsewhere", "com/acme/A.java"),
+        ("app-java", "../../secret.java"),
+        ("app-java", "/etc/passwd"),
+        ("a/b", "com/acme/A.java"),
+    ],
+)
+def test_unsafe_manifest_paths_are_refused_before_anything_is_read(tmp_path, copy, file):
+    world, _ = _setup(tmp_path)
+    bad = tmp_path / "bad.jsonl"
+    write_manifest([_row(copy, file, 8, [])], bad)
+    with pytest.raises(mc.CopyError, match="unsafe"):
+        _run(tmp_path, world, bad)
+
+
+def test_unsafe_data_flow_path_is_refused(tmp_path):
+    world, _ = _setup(tmp_path)
+    bad = tmp_path / "bad.jsonl"
+    write_manifest([_row("app-java", "com/acme/A.java", 8, [("../x.java", 1)])], bad)
+    with pytest.raises(mc.CopyError, match="unsafe file path"):
+        _run(tmp_path, world, bad)

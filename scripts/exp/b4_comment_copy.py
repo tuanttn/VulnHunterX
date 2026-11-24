@@ -53,6 +53,22 @@ class CopyError(RuntimeError):
 # ── plan and transform ───────────────────────────────────────────────────────
 
 
+def _safe_relative(path: str) -> bool:
+    parts = Path(path.replace("\\", "/")).parts
+    absolute = path.startswith(("/", "\\")) or Path(path).is_absolute()
+    return bool(path) and not absolute and ".." not in parts and ":" not in path
+
+
+def _check_row_paths(row: dict[str, Any]) -> None:
+    """A manifest row must name a plain copy and files inside it."""
+    copy = str(row["copy_name"])
+    if not copy or copy in (".", "..") or "/" in copy or "\\" in copy:
+        raise CopyError(f"unsafe copy name {copy!r}")
+    for rel in (row["file"], *(s["file"] for s in row.get("data_flow") or [])):
+        if not _safe_relative(str(rel)):
+            raise CopyError(f"unsafe file path {rel!r} in {copy}")
+
+
 def plan_insertions(rows: list[dict[str, Any]]) -> Insertions:
     """The distinct flagged lines of each (copy, file), ascending."""
     lines: dict[tuple[str, str], set[int]] = defaultdict(set)
@@ -233,6 +249,10 @@ def run(
         raise CopyError(f"{manifest} has no rows")
     if any("condition" in row for row in rows):
         raise CopyError(f"{manifest} already carries a condition; give it the original manifest")
+    if not suffix.startswith("-") or suffix.strip("-") == "" or "/" in suffix or "\\" in suffix:
+        raise CopyError(f"suffix {suffix!r} must start with '-' and name the copy (e.g. -mc)")
+    for row in rows:
+        _check_row_paths(row)
     insertions = plan_insertions(rows)
     by_copy: dict[str, dict[str, list[int]]] = defaultdict(dict)
     for (copy, file), lines in insertions.items():

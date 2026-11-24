@@ -17,8 +17,7 @@ from vuln_hunter_x.context import repo_signals as rs
 def fake_repo(tmp_path: Path) -> Path:
     """A minimal aiohttp-style repo with a disabled middleware + a live method."""
     (tmp_path / "requirements.txt").write_text("aiohttp==3.5.3\naiohttp-jinja2==1.1.0\n")
-    (tmp_path / "app.py").write_text(
-        textwrap.dedent("""
+    (tmp_path / "app.py").write_text(textwrap.dedent("""
         from aiohttp import web
         from mw import session_middleware
 
@@ -26,32 +25,25 @@ def fake_repo(tmp_path: Path) -> Path:
             session_middleware,
             # csrf_middleware,
         ])
-    """)
-    )
-    (tmp_path / "mw.py").write_text(
-        textwrap.dedent("""
+    """))
+    (tmp_path / "mw.py").write_text(textwrap.dedent("""
         async def session_middleware(request, handler):
             return await handler(request)
 
         async def csrf_middleware(request, handler):
             return await handler(request)
-    """)
-    )
-    (tmp_path / "dao.py").write_text(
-        textwrap.dedent("""
+    """))
+    (tmp_path / "dao.py").write_text(textwrap.dedent("""
         # create connection to the database
         async def create(conn, name):
             await conn.execute("INSERT ... '%s'" % name)
-    """)
-    )
-    (tmp_path / "views.py").write_text(
-        textwrap.dedent("""
+    """))
+    (tmp_path / "views.py").write_text(textwrap.dedent("""
         from dao import create
 
         async def handler(conn, name):
             await create(conn, name)
-    """)
-    )
+    """))
     return tmp_path
 
 

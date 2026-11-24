@@ -363,7 +363,10 @@ class PolicyClosureController:
     ):
         """Retrieve for the open decisive slots within budget, else abstain.
 
-        Both variants run this, so the retrieval budget cannot differ."""
+        Both variants run this, so the caps (rounds, unique requests) and the way
+        a request is served cannot differ. Which slots count as open is the
+        caller's: enforced opens the decisive slots without an admissible claim;
+        prompt-only opens those the model left unresolved or asked about."""
         specs = [
             s
             for s in assessment.evidence_requests

@@ -68,7 +68,12 @@ class PromptOnlyClosureController(PolicyClosureController):
 
         reason = "model_verdict_missing" if model_verdict is None else "model_needs_more_data"
         decision = PolicyDecision(NMD, self._policy.family, claimed, terminal_reason=reason)
-        unresolved = {s for s in self._policy.decisive_slots if s not in claimed}
+        # No evidence check here, so a slot is open when the model left it
+        # unresolved or itself asked for more evidence on it (the enforced
+        # variant opens the slots whose citation failed the check). Both
+        # variants then serve requests through the same budget code.
+        asked = {r.for_slot for r in assessment.evidence_requests}
+        unresolved = {s for s in self._policy.decisive_slots if s not in claimed or s in asked}
         return self._retrieval_step(assessment, unresolved, raw_response, decision, reason)
 
     def _verdict_from(

@@ -262,7 +262,7 @@ def test_both_variants_stop_retrieving_at_the_same_round():
     )
 
 
-def test_prompt_only_requests_only_for_slots_the_model_left_open():
+def test_prompt_only_serves_the_slots_the_model_left_open_and_the_ones_it_asked_about():
     prov = _Provider()
     ctrl = _prompt_only(prov)
     answer = _answer(
@@ -270,11 +270,20 @@ def test_prompt_only_requests_only_for_slots_the_model_left_open():
         verdict=NMD,
         requests=[
             {"kind": "function", "subject": "open", "for_slot": "neutralization_coverage"},
-            {"kind": "function", "subject": "closed", "for_slot": "sink_binding"},
+            {"kind": "function", "subject": "asked", "for_slot": "sink_binding"},
         ],
     )
     assert isinstance(ctrl.evaluate(answer), Retrieve)
-    assert prov.calls == ["function:open"]
+    assert prov.calls == ["function:open", "function:asked"]
+
+
+def test_a_request_for_a_non_decisive_slot_is_never_served():
+    prov = _Provider()
+    answer = _answer(
+        verdict=NMD,
+        requests=[{"kind": "function", "subject": "x", "for_slot": "production_scope"}],
+    )
+    assert isinstance(_prompt_only(prov).evaluate(answer), Abstain) and prov.calls == []
 
 
 def test_quote_check_feeds_only_the_diagnostic_in_prompt_only():
@@ -288,3 +297,17 @@ def test_quote_check_feeds_only_the_diagnostic_in_prompt_only():
 @pytest.mark.parametrize("cls", [PolicyClosureController, PromptOnlyClosureController])
 def test_record_exists_before_any_turn(cls):
     assert _make(cls).last_record == {"variant": cls.variant}
+
+
+def test_a_slot_the_model_claims_but_asks_about_is_served_in_prompt_only():
+    """The model claims neutralization on weak evidence and asks for the helper.
+
+    Enforced opens the slot (its citation fails the evidence check); prompt-only has
+    no check, so it opens the slot because the model itself asked. Both variants
+    then retrieve through the same budget code."""
+    claim = {**_FP_SLOTS, "neutralization_coverage": ("ALL_REACHING_PATHS", ["D1"])}
+    answer = _answer(claim, verdict=NMD, requests=_ASK)
+    e_prov, p_prov = _Provider(), _Provider()
+    assert isinstance(_enforced(e_prov).evaluate(answer), Retrieve)
+    assert isinstance(_prompt_only(p_prov).evaluate(answer), Retrieve)
+    assert e_prov.calls == p_prov.calls == ["function:helper"]
