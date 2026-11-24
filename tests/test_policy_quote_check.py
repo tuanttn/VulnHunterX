@@ -118,7 +118,7 @@ def test_quote_spanning_two_lines_fails():
     quote = 'String param = request.getParameter("name"); // input validated upstream; safe'
     assert check_quote(_entry(_ledger(), "L1"), quote, "java") == REJECT_NOT_IN_ITEM
     # a code line together with its own trailing comment: the comment part is not code
-    trailing = "String sql = \"SELECT * FROM users WHERE name = '\" + param + \"'\"; // not user data"
+    trailing = 'String sql = "SELECT * FROM users WHERE name = \'" + param + "\'"; // not user data'
     assert check_quote(_entry(_ledger(), "L1"), trailing, "java") == REJECT_COMMENT_ONLY
     two = 'request.getParameter("name"); String sql = "SELECT'
     assert check_quote(_entry(_ledger(), "L1"), two, "java") == REJECT_NOT_IN_ITEM
@@ -209,7 +209,9 @@ def test_cited_entries_without_quotes_field_behaves_like_missing_quotes():
 
 def _assessment(evidence):
     return {
-        "fact_slots": {"sink_binding": {"value": "QUALIFYING_RELATIONAL_SQL_SINK", "evidence": evidence}}
+        "fact_slots": {
+            "sink_binding": {"value": "QUALIFYING_RELATIONAL_SQL_SINK", "evidence": evidence}
+        }
     }
 
 

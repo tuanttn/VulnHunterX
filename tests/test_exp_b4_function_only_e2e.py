@@ -14,9 +14,8 @@ from __future__ import annotations
 import json
 from unittest.mock import patch
 
-import pytest
-
 import exp_world as w
+import pytest
 
 _SENTINEL = "ZZOUTSIDEZZ"
 

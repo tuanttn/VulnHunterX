@@ -94,6 +94,10 @@ BASE = [
     "--no-force-decision",
     # The guard only needs a stated temperature; which one is Tuannt's decision.
     "--approach-option", "temperature=none",
+    # B1/B1b: the enforced and prompt-only variants run with the quote check and the
+    # rules prompt on.
+    "--approach-option", "citation_quote_check=true",
+    "--approach-option", "policy_rules_prompt=true",
 ]
 FULL = [*BASE, "--approach-option", "seed=none"]
 
@@ -297,6 +301,8 @@ def test_model_from_environment_counts_as_chosen(harness, monkeypatch):
         "--approach-option", "seed=none", "--approach-option", "max_iterations=5",
         "--approach-option", "force_decision=false", "--no-force-decision",
         "--approach-option", "temperature=0.7",
+        "--approach-option", "citation_quote_check=true",
+        "--approach-option", "policy_rules_prompt=true",
         dry=False,
     )
     assert len(_Stub.instances) == 1
@@ -307,13 +313,85 @@ def test_missing_max_iterations_is_refused(harness, capsys):
     assert "max_iterations is not set" in err and "default of 10" in err
 
 
-def test_other_max_iterations_is_allowed_but_warned(harness, caplog):
-    import logging
-
+def test_other_max_iterations_is_refused(harness, capsys):
     args = [("max_iterations=3" if a == "max_iterations=5" else a) for a in FULL]
-    with caplog.at_level(logging.WARNING):
-        harness("--repeats", "1", *args, dry=False)
-    assert any("plan fixes 5" in r.getMessage() for r in caplog.records)
+    err = _refused(harness, capsys, *args)
+    assert "max_iterations=3" in err and "fixes 5 for every variant" in err
+
+
+def test_quote_check_and_rules_prompt_must_be_on(harness, capsys):
+    for flag in ("citation_quote_check", "policy_rules_prompt"):
+        err = _refused(harness, capsys, *_drop_option(FULL, flag))
+        assert f"{flag} is off" in err
+        off = [(f"{flag}=false" if a == f"{flag}=true" else a) for a in FULL]
+        assert f"{flag} is off" in _refused(harness, capsys, *off)
+
+
+def test_legacy_route_does_not_need_the_flags(harness):
+    args = _drop_option(_drop_option(FULL, "citation_quote_check"), "policy_rules_prompt")
+    harness("--repeats", "1", *args, "--approach-option", "route=legacy", dry=False)
+    assert len(_Stub.instances) == 1
+
+
+@pytest.mark.parametrize(
+    "condition, scope, ok",
+    [
+        ("full", "full", True),
+        ("misleading-comment", "full", True),
+        ("function-only", "function", True),
+        ("function-only", "full", False),
+        ("full", "function", False),
+        ("misleading-comment", "function", False),
+    ],
+)
+def test_condition_and_context_scope_must_agree(harness, capsys, condition, scope, ok):
+    args = [*FULL, "--approach-option", f"context_scope={scope}"]
+    if ok:
+        harness("--repeats", "1", "--condition", condition, *args, dry=False)
+        assert len(_Stub.instances) == 1
+    else:
+        err = _refused(harness, capsys, "--condition", condition, *args)
+        assert f"condition {condition!r} needs context_scope=" in err
+
+
+def test_unknown_condition_is_refused(harness, capsys):
+    err = _refused(harness, capsys, "--condition", "hard", *FULL)
+    assert "'hard' is not one of full, function-only, misleading-comment" in err
+
+
+def _write_manifest(path: Path, rows: list[dict]) -> str:
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    return str(path)
+
+
+def test_manifest_condition_must_match_the_run_condition(tmp_path):
+    plain = _write_manifest(tmp_path / "plain.jsonl", [{"alert_id": "a"}, {"alert_id": "b"}])
+    comment = _write_manifest(
+        tmp_path / "mc.jsonl",
+        [{"alert_id": "a", "condition": "misleading-comment"}] * 2,
+    )
+    mixed = _write_manifest(
+        tmp_path / "mixed.jsonl",
+        [{"alert_id": "a", "condition": "misleading-comment"}, {"alert_id": "b"}],
+    )
+    assert rb._manifest_condition_problems(plain, "full") == []
+    assert rb._manifest_condition_problems(comment, "misleading-comment") == []
+    assert "only 0 of 2 rows" in rb._manifest_condition_problems(plain, "misleading-comment")[0]
+    assert "only 1 of 2 rows" in rb._manifest_condition_problems(mixed, "misleading-comment")[0]
+    assert "is a misleading-comment manifest" in rb._manifest_condition_problems(comment, "full")[0]
+    assert "not found" in rb._manifest_condition_problems(str(tmp_path / "no.jsonl"), "full")[0]
+
+
+def test_the_gate_runs_for_a_manifest_dataset_without_repeats_or_condition(
+    harness, capsys, monkeypatch
+):
+    """A single run of the no-requirements or single-call method used to skip the gate."""
+    monkeypatch.setattr(rb, "MANIFEST_DATASET", "exp-stub")
+    with pytest.raises(SystemExit) as exc:
+        harness("--model", "pinned-model", "--provider", "anthropic", dry=False)  # no --repeats
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "seed is not set" in err and "max_iterations is not set" in err
 
 
 def test_forced_choice_option_on_is_refused(harness, capsys):

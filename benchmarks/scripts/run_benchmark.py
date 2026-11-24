@@ -622,7 +622,10 @@ def _llm_preflight(provider: str, model: str, call_log: Path | None = None) -> N
         client = LLMClient(
             provider=provider,
             model=model,
-            temperature=0.0,
+            # The probe must not send what the experiment forbids (a fixed seed or
+            # temperature): it is a real model call and shows up in the call log.
+            temperature=None,
+            seed=None,
             max_tokens=4,
             ollama_api_keys=_load_ollama_api_keys(),
             # The preflight is a real model call: record its returned model ID too.
@@ -709,6 +712,40 @@ def _seed_option_problems(
 
 
 _EXPERIMENT_MAX_ITERATIONS = "5"
+EXPERIMENT_CONDITIONS = ("full", "function-only", "misleading-comment")
+# Condition -> the context scope an approach must run with.
+_CONDITION_SCOPE = {"full": "full", "function-only": "function", "misleading-comment": "full"}
+MANIFEST_DATASET = "alert-manifest"
+
+
+def _manifest_condition_problems(manifest: str, condition: str) -> list[str]:
+    """Rows of a manifest carry ``condition`` only in the misleading-comment copy.
+
+    The condition of the run must agree with the manifest it reads: the comment
+    copy is run under ``misleading-comment`` and nothing else, and no other
+    condition may read it."""
+    path = Path(manifest)
+    if not path.is_file():
+        return [f"manifest not found for the condition check: {path}"]
+    total = tagged = 0
+    with path.open(encoding="utf-8") as fh:
+        for raw in fh:
+            if not raw.strip():
+                continue
+            row = json.loads(raw)
+            total += 1
+            tagged += 1 if row.get("condition") == "misleading-comment" else 0
+    if condition == "misleading-comment" and tagged != total:
+        return [
+            f"--condition misleading-comment needs a comment-copy manifest: only {tagged} of "
+            f"{total} rows of {path.name} carry condition=misleading-comment"
+        ]
+    if condition != "misleading-comment" and tagged:
+        return [
+            f"{path.name} is a misleading-comment manifest ({tagged} rows) but the condition "
+            f"is {condition!r}"
+        ]
+    return []
 
 
 def _experiment_config_problems(
@@ -719,6 +756,8 @@ def _experiment_config_problems(
     provider_explicit: bool,
     force_decision_flag: bool,
     nmd_handling: str,
+    condition: str = "full",
+    manifest: str | None = None,
 ) -> tuple[list[str], list[str]]:
     """Check an experiment run (``--repeats``/``--condition``, real model) against
     the fixed configuration of plan v3.3 / ``config.md``.
@@ -732,6 +771,15 @@ def _experiment_config_problems(
 
     errors: list[str] = []
     warnings_: list[str] = []
+    if condition not in EXPERIMENT_CONDITIONS:
+        errors.append(
+            f"--condition {condition!r} is not one of {', '.join(EXPERIMENT_CONDITIONS)}"
+        )
+    elif manifest:
+        try:
+            errors += _manifest_condition_problems(manifest, condition)
+        except (OSError, ValueError) as exc:
+            errors.append(f"manifest could not be read for the condition check: {exc}")
     if not model_explicit:
         errors.append(
             "no model chosen: pass --model (or set LLM_MODEL); the harness would use its "
@@ -771,9 +819,9 @@ def _experiment_config_problems(
                     f"{_EXPERIMENT_MAX_ITERATIONS})"
                 )
             elif value.strip() != _EXPERIMENT_MAX_ITERATIONS:
-                warnings_.append(
+                errors.append(
                     f"{name}: max_iterations={value}, the plan fixes "
-                    f"{_EXPERIMENT_MAX_ITERATIONS}"
+                    f"{_EXPERIMENT_MAX_ITERATIONS} for every variant"
                 )
         if "force_decision" in schema:
             wants_force_flag = True
@@ -807,6 +855,26 @@ def _experiment_config_problems(
                     errors.append(
                         f"{name}: temperature={raw_temperature!r} is neither 'none' nor a number"
                     )
+        route = options.get("route", schema["route"].default if "route" in schema else "")
+        for flag in ("citation_quote_check", "policy_rules_prompt"):
+            if flag in schema and route != "legacy":
+                try:
+                    on = _to_bool(options.get(flag, "false"))
+                except ValueError:
+                    on = False
+                if not on:
+                    errors.append(
+                        f"{name}: {flag} is off; the enforced and prompt-only variants run "
+                        f"with it on (pass --approach-option {flag}=true)"
+                    )
+        if "context_scope" in schema and condition in _CONDITION_SCOPE:
+            wanted = _CONDITION_SCOPE[condition]
+            actual = options.get("context_scope", "full").strip().lower()
+            if actual != wanted:
+                errors.append(
+                    f"{name}: condition {condition!r} needs context_scope={wanted} "
+                    f"(got {actual})"
+                )
         if "require_context" in schema:
             try:
                 needed = _to_bool(options.get("require_context", "true"))
@@ -1505,7 +1573,8 @@ def main() -> int:
     # Experiment runs (--repeats/--condition) with a real model must not rely on a
     # harness default that differs from the fixed configuration: model, provider,
     # seed, iteration limit, forced choice, context requirement, NMD scoring.
-    if repeat_naming and not args.dry_run:
+    manifest_run = MANIFEST_DATASET in datasets
+    if (repeat_naming or manifest_run) and not args.dry_run:
         errors, config_warnings = _experiment_config_problems(
             approaches,
             _parse_kv_options(args.approach_option),
@@ -1513,6 +1582,10 @@ def main() -> int:
             provider_explicit=provider_explicit,
             force_decision_flag=args.force_decision,
             nmd_handling=args.nmd_handling,
+            condition=condition,
+            manifest=_parse_kv_options(args.dataset_option).get("manifest")
+            if manifest_run
+            else None,
         )
         if errors:
             parser.error(

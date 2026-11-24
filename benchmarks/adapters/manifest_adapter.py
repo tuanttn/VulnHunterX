@@ -127,6 +127,11 @@ def row_to_entry(row: dict[str, Any], where: str = "row") -> GroundTruthEntry:
         "copy_name": copy_name,
         "alert_id": str(row["alert_id"]),
     }
+    # Set only by the misleading-comment copy (B4): which condition the manifest
+    # belongs to, and where the alert was before the comment line was inserted.
+    for key in ("condition", "orig_line", "orig_copy_name", "comment_line"):
+        if key in row:
+            metadata[key] = row[key]
     return GroundTruthEntry(
         id=str(row["alert_id"]),
         source_dataset=SOURCE_DATASET,
