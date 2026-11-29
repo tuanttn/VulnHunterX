@@ -284,3 +284,53 @@ New protocol (`scripts/exp/b7_labels.py`, `docs/labeling/guide_vi.md`, branch `e
 - Not run: the full ingest/agree/merge flow on the real packets (no real labels exist; the synthetic end-to-end test covers the code path). No model was called, nothing was sent.
 
 Open points for Khoa and Tuannt: who the two students are (at least one not an author; consent and credit), whether Tuannt can adjudicate alone, a fallback sampling rule if the capacity gate fails (needs Tuannt's approval; v3.3 says every alert), whether to also report Cohen's kappa, an English guide for the appendix. Effort estimate 35-86 hours per student for 207 alerts at 10-25 minutes each; this is the largest schedule risk. Labels, guide, student files and adjudication file must join the freeze list (config §1.8) before any method runs on the real-app track.
+
+
+## Day 9 – Fri 27 Nov 2026 – P4 Smoke preparation (run 29–30 Nov, machine clock)
+
+Branch `exp/day9-smoke` (from `exp/day8-b5-freeze`), not yet committed. The smoke itself has **not** been run.
+
+### Model and access (decisions of Khoa, 29–30 Nov)
+- Model `deepseek-ai/deepseek-v4.1-flash-1017-maas` on Vertex AI (provider `vertex`), location `global`. Returned model ID in the check calls: the same string. The model is marked Preview by Google.
+- Access: Application Default Credentials through `GOOGLE_APPLICATION_CREDENTIALS`. The credentials file lives outside the repository and outside `exp-data`; no code opens, copies or logs it, and neither its path nor the project ID is written in the repository or in this log. The service account cannot list or create endpoints (HTTP 403), so self-deployed models (Qwen 3.x, Foundation-Sec, Gemma 4 12B) are not usable; only managed (MaaS/partner) models are.
+- Temperature `none` (not sent; the service default applies). Seed not sent. Plan B6: "repeats rely on natural variation".
+- Price (Google partner-model pricing page, checked 29 Nov): $0.30 / $1.20 per million input / output tokens, $0.006 per million cache hits. LiteLLM has no price for this ID, so logged costs read $0; the capacity report takes the prices as arguments.
+- Model calls made so far, all outside the harness, prompt "Reply with: OK", no dataset content: 4 DeepSeek calls (10 tokens each), 1 Claude Haiku 5.5 call (19 tokens), plus calls that failed before running (404 for not-offered models, one 429 at `us-east5`).
+
+### Code (day 9)
+- `vertex` provider in `llm/client.py`: LiteLLM `vertex_ai/` route, project from `VERTEXAI_PROJECT`, location `VERTEXAI_LOCATION` (default `global`). Retries of transient errors are done by the client, not LiteLLM, so every attempt is one call-log line (`attempt`, `max_attempts`; default 4 retries, `VERTEXAI_NUM_RETRIES`); `Retry-After` honoured up to 300 s. The final error is reduced to type and HTTP status (`VertexCallError`), so results carry no error text; LiteLLM log lines that name an ADC file (the configured path, gcloud's default path, or any path ending in one of those file names) have the whole path replaced, and their tracebacks are dropped. Log text from other libraries is not filtered. `.gitignore` now also excludes `application_default_credentials.json`, `*credentials*.json` and `*service[-_]account*.json`.
+- Harness (`run_benchmark.py`): in experiment runs every failed (`ERROR`) run is retried once after the first pass, in a new session (plan §8 "each failed run retried once"); the first attempt is kept in `failed_first_attempts.jsonl`; an unresolved run (`NMD`) is a result and is never retried. Resume retries pending failures on the dataset's own entries and keeps the pair's wall time. `run_config.json` and a per-invocation `invocations.jsonl` record jobs, LLM concurrency and the retry policy.
+- `scripts/exp/b9_smoke_sample.py` (smoke list), `b9_smoke_run.py` (run matrix), `b9_capacity.py` (capacity report). B5 loader and instrument check also audit the calls of a replaced first attempt.
+- Reviewed three times by an independent agent (Codex); all findings fixed or answered.
+
+### Definitions fixed for the smoke (consistent with plan B2 and §8)
+- A run whose model loop ends without a verdict (iteration limit, retrieval budget) is `NMD` (unresolved), never retried and never a dismissal.
+- `end_reason = no_verdict` means the engine returned no verdict object at all for the finding; with one finding and no filter that is a software failure, so it is `ERROR` and retried once like every failed run. Report §8 called this "no_verdict is failed while B2 says unresolved"; that sentence mixed up the two cases. If `no_verdict` appears in the smoke it is investigated as a bug before the pilot.
+- Retries apply alike to every method; first-attempt and final failures are reported per method. The budget of enforced and prompt-only (C2) is unchanged.
+
+### Smoke list
+- `b9_smoke_sample --size 20 --seed 20261130` on `dev_manifest.jsonl` (`0d3e886e…`): 20 Juliet alerts, cmdi 4 genuine / 4 false alarm, path 3 / 3, SQLi 3 / 3.
+- `exp-data/work/smoke/smoke_ids.txt`, SHA-256 `a419393d3ca6031ed32657743bc7c426588cd6aa8aa27cefd32baad7ad6cc634`. The same IDs are in `dev_manifest_mc.jsonl` (`25c872da…`). The runner re-draws the list from the seed before it starts and refuses a list that differs.
+
+### Run matrix (plan §5.3, §6)
+- Per alert: enforced 3 repeats and prompt-only 3 repeats in each of full, function-only and misleading-comment; no-requirements 1 run in each; single call 1 run at full. 22 runs per alert, **440 runs** for the matrix. Plan §5.3 says "Smoke is 400 runs"; the difference is that both hard-condition candidates run, because the hard condition is chosen on the pilot.
+- Throttle probe: the enforced full-context cell, repeat 1, at parallelism 8 and 16, one directory each: 40 runs. Total 480 runs, estimated about $5–6 at the prices above (not measured yet).
+- Matrix at parallelism 4 (`-j 4 --llm-concurrency 4`). Repository-method order rotates by condition and level; start and end times of each cell go to `smoke_progress.jsonl`.
+- The runner stops after any cell whose checkpoints are not completed, do not hold exactly the 20 alerts, or keep more than 10% failed runs after the retry (the harness exits 0 in all these cases).
+
+### Storage and backup
+- Raw results outside git: `exp-data/results/smoke/<UTC date>_matrix_j4`, `…_probe_j8`, `…_probe_j16`; capacity report and smoke list in `exp-data/work/smoke/`. Accepted by Khoa on 30 Nov; plan §9 says Tuannt names the storage, so Tuannt to confirm.
+- Each run directory holds its own copy of the plan, `smoke_progress.jsonl` and `SHA256SUMS` (written also after a stop).
+- Backup after each phase: copy `exp-data/results` and `exp-data/work/smoke` to a second physical disk (`robocopy … /E /COPY:DAT /DCOPY:T /R:2 /W:5`), check with `python -m scripts.exp.b9_smoke_run --verify <copy>`, and record here the location, date and the SHA-256 of each `SHA256SUMS`. No cloud copy without Tuannt (it would send dataset code and model output to another service).
+
+### Dry run (no model call), 29 Nov
+- `b9_smoke_run --execute --dry-run --probe-levels 8 16` into `exp-data/results/smoke-dryrun/` (separate `*_dryrun_*` directories): 12 cells, 24 checkpoints, every one `completed` with exactly the 20 smoke alerts; no call log written; `--verify` passes. `SHA256SUMS` of the matrix directory: `e6e26a7d4d8a0cecb1384dcd19c05911b7dde6611c42082ba4caf92c69ad6c3b`.
+- The dry run does not reach the engine, so repository and context were checked separately: `suite-java` and `suite-java-mc` both resolve and have all context CSVs.
+
+### Checks
+Full `tests/` (CodeQL not on PATH): **4708 passed, 2 failed, 214 skipped** (the two baseline Windows-path failures; `test_recall_1192_services.py` ignored as before). `benchmark/tests/`: 58 passed. `ruff check` (src, scripts/exp, new tests), `ruff format --check src`, `mypy src`, `git diff --check`: clean; the B904 in `run_benchmark.py` exists at HEAD. Mutation checks: the harness retry, the resumed-retry entry lookup, the instrument audit of first attempts, the projection rounding and the runner's cell check each fail their tests when broken.
+
+### Still open
+1. Tuannt: confirm the storage; the `no_verdict` definition above; the 440 + 40 smoke size.
+2. Run the smoke (Khoa), then `b9_capacity --run-dir <matrix dir> --smoke-ids … --price-in 0.30 --price-out 1.20`, then the backup.
+3. Known limits: `Retry-After` given as an HTTP date is not parsed (falls back to the backoff); `env-check` of the CLI does not know the `vertex` provider; repeats of one cell run back to back, so time effects are balanced by the order rotation, not removed.
