@@ -19,6 +19,12 @@ uv.lock
 .coverage
 .env*
 test-apps
+# Google Cloud credentials (Application Default Credentials, service-account keys):
+# never stage them, wherever they are copied in the tree.
+application_default_credentials.json
+*credentials*.json
+*service-account*.json
+*service_account*.json
 
 # Benchmarks — large datasets and results are git-ignored
 benchmarks/datasets/

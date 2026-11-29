@@ -59,6 +59,11 @@ benchmark = [
     "tabulate>=0.9",
     "matplotlib>=3.8",
 ]
+vertex = [
+    # LiteLLM's vertex_ai/ route imports google-auth lazily for Application
+    # Default Credentials; it is not a litellm dependency.
+    "google-auth>=2.30,<3",
+]
 cli = [
     "argcomplete>=3.0",  # optional shell tab-completion for vuln-hunter-x
 ]

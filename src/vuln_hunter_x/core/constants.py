@@ -12,8 +12,21 @@ import multiprocessing
 # ── LLM defaults ──────────────────────────────────────────────────────
 # Providers accepted by --provider and LLM_PROVIDER. Keep in sync with the
 # per-provider branches in llm/client.py and cli/env.py.
-SUPPORTED_PROVIDERS = ("openai", "ollama", "anthropic", "deepseek", "gemini")
+SUPPORTED_PROVIDERS = ("openai", "ollama", "anthropic", "deepseek", "gemini", "vertex")
 DEFAULT_LLM_PROVIDER = "openai"
+# Vertex AI (provider "vertex"): models served by Google, e.g. MaaS partner
+# models such as ``deepseek-ai/deepseek-v4.1-flash-1017-maas``. Auth is
+# Application Default Credentials only (GOOGLE_APPLICATION_CREDENTIALS or
+# ``gcloud auth application-default login``); the client never opens the file.
+DEFAULT_VERTEX_LOCATION = "global"
+# Retries of a transient Vertex error (429, 5xx, connection, timeout). The client
+# retries itself instead of LiteLLM so that every attempt, failed ones included,
+# is one line in the call log (override: VERTEXAI_NUM_RETRIES).
+DEFAULT_VERTEX_NUM_RETRIES = 4
+VERTEX_RETRY_BASE_SECONDS = 4.0
+VERTEX_RETRY_MAX_SECONDS = 60.0  # cap of the client's own exponential backoff
+# A server-sent Retry-After (seconds) is honoured up to this; only a longer one is cut.
+VERTEX_RETRY_AFTER_MAX_SECONDS = 300.0
 DEFAULT_LLM_MODEL = "gpt-4o"
 # #150: single-pass verification must be reproducible run-to-run, so the
 # default is greedy decoding plus a fixed seed (below). The self-consistency

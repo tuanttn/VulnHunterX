@@ -116,7 +116,10 @@ def instrument(runs: Iterable[Run], call_records: Sequence[Mapping[str, Any]] | 
         if not r.has_context_path:
             problems.append(f"{r.method}/{r.condition}/r{r.repeat}/{r.alert_id}: no real context path")
     logged = failed_calls = probes = 0
-    run_ids = {r.run_id for r in repo_runs if r.run_id}
+    # A retried run's failed first attempt made calls too; they are audited with it.
+    run_ids = {r.run_id for r in repo_runs if r.run_id} | {
+        r.retry_of_run_id for r in repo_runs if r.retry_of_run_id
+    }
     for i, rec in enumerate(call_records or []):
         if rec.get("phase") and not rec.get("run_id"):
             probes += 1

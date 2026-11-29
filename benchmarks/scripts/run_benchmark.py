@@ -48,6 +48,7 @@ import threading
 import time
 import uuid
 import warnings
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -94,6 +95,7 @@ from benchmarks.scripts._progress import (  # noqa: E402
     print_run_footer,
     print_run_header,
 )
+from vuln_hunter_x.core.constants import DEFAULT_VERTEX_NUM_RETRIES  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -476,6 +478,16 @@ def _save_checkpoint(
         logger.debug("Checkpoint saved (%s): %s  [%d entries]", status, path.name, len(results))
 
 
+def _checkpoint_wall_seconds(run_dir: Path, dataset: str, approach: str) -> float:
+    """Wall time stored in a pair's checkpoint (0 when absent or unreadable)."""
+    try:
+        data = json.loads(_checkpoint_path(run_dir, dataset, approach).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0.0
+    wall = (data.get("metrics") or {}).get("wall_seconds") if isinstance(data, dict) else None
+    return float(wall) if isinstance(wall, int | float) else 0.0
+
+
 def _load_checkpoint(
     run_dir: Path, dataset: str, approach: str
 ) -> tuple[str, set[str], list[BenchmarkResult]] | None:
@@ -541,6 +553,30 @@ def _save_run_config(run_dir: Path, config: dict) -> None:
         _atomic_write_json(path, config)
 
 
+INVOCATIONS_LOG = "invocations.jsonl"
+_INVOCATION_KEYS = (
+    "model", "provider", "approaches", "approach_options", "condition", "repeats",
+    "jobs", "llm_concurrency", "retry_failed_once", "vertex_num_retries", "max_iterations",
+    "resume", "only_entries",
+)
+
+
+def _append_invocation(
+    run_dir: Path, config: dict, *, resume: bool = False, only_entries: str | None = None
+) -> None:
+    """One line per harness invocation of this directory.
+
+    ``run_config.json`` is written by the first invocation only, so a later one with
+    other parallelism or retry settings would be described wrongly; this log keeps
+    every invocation's own settings (read by the smoke capacity report)."""
+    record = {k: config.get(k) for k in _INVOCATION_KEYS if k in config}
+    record["resume"] = bool(resume)
+    record["only_entries"] = only_entries
+    record["started_at"] = datetime.now(tz=UTC).isoformat()
+    with open(run_dir / INVOCATIONS_LOG, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, sort_keys=True, default=str) + "\n")
+
+
 def _check_run_config_drift(run_dir: Path, current: dict) -> None:
     """Warn if key args differ from the stored run config."""
     path = run_dir / "run_config.json"
@@ -551,7 +587,11 @@ def _check_run_config_drift(run_dir: Path, current: dict) -> None:
     except (json.JSONDecodeError, OSError):
         return
     drift = [
-        k for k in ("model", "provider", "nmd_handling", "anchor", "anchor_alignment")
+        k
+        for k in (
+            "model", "provider", "nmd_handling", "anchor", "anchor_alignment",
+            "jobs", "llm_concurrency", "retry_failed_once", "vertex_num_retries",
+        )
         # `k in stored` keeps resumes of pre-anchor-era runs warning-free.
         if k in stored and stored.get(k) != current.get(k)
     ]
@@ -897,6 +937,100 @@ def _repeat_suffix(route: str | None, condition: str, repeat: int) -> str:
     return "_" + "_".join(parts)
 
 
+FIRST_ATTEMPTS_LOG = "failed_first_attempts.jsonl"
+
+
+def _archived_first_attempts(run_dir: Path) -> set[tuple[str, str, str]]:
+    """``(approach, entry_id, run_id)`` already in the first-attempt archive."""
+    path = run_dir / FIRST_ATTEMPTS_LOG
+    seen: set[tuple[str, str, str]] = set()
+    if path.is_file():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            seen.add((str(row.get("approach")), str(row.get("entry_id")), str(row.get("run_id"))))
+    return seen
+
+
+def _retry_failed_once(
+    results: list[BenchmarkResult],
+    evaluate_entry: Callable[[GroundTruthEntry], BenchmarkResult],
+    run_dir: Path,
+    dataset_name: str,
+    approach_name: str,
+    findings_log: Path,
+    save_progress: Callable[[list[BenchmarkResult]], None],
+    entry_by_id: dict[str, GroundTruthEntry],
+) -> int:
+    """Run every not-yet-retried ``ERROR`` row of ``results`` once more, in place.
+
+    A row is retried when it failed and carries no ``attempt`` mark, so rows loaded by
+    ``--resume`` are covered and an interrupted retry pass resumes where it stopped:
+    each replacement is checkpointed at once through ``save_progress``. The first
+    attempt goes to ``failed_first_attempts.jsonl`` once per run ID (labels and end
+    reason, not the error text, which can name local files or echo request data).
+    Retries run one at a time after the first pass, so a burst of throttling has had
+    time to pass. Returns the number of rows retried.
+    """
+    failed = [
+        i
+        for i, r in enumerate(results)
+        if r.predicted_label == PRED_ERROR and "attempt" not in (r.result_metadata or {})
+    ]
+    if not failed:
+        return 0
+    logger.info(
+        "Retrying %d failed run(s) of %s × %s once", len(failed), dataset_name, approach_name
+    )
+    archived = _archived_first_attempts(run_dir)
+    first_log = run_dir / FIRST_ATTEMPTS_LOG
+    for i in failed:
+        first = results[i]
+        # The dataset's own entry: a row loaded by --resume carries only a stub
+        # (no snippet, no repository metadata), which no approach can verify.
+        entry = entry_by_id.get(first.entry.id)
+        if entry is None:
+            logger.warning(
+                "[%s] failed run not retried: the entry is no longer in the dataset",
+                first.entry.id,
+            )
+            continue
+        first_meta = first.result_metadata or {}
+        key = (approach_name, entry.id, str(first_meta.get("run_id")))
+        if key not in archived:
+            record = {
+                "dataset": dataset_name,
+                "approach": approach_name,
+                "entry_id": entry.id,
+                "predicted": first.predicted_label,
+                "elapsed_s": round(first.elapsed_seconds, 2),
+                **{
+                    k: first_meta[k]
+                    for k in ("run_id", "repeat", "condition", "route", "end_reason")
+                    if k in first_meta
+                },
+            }
+            with open(first_log, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, sort_keys=True) + "\n")
+            archived.add(key)
+        retry = evaluate_entry(entry)
+        meta = dict(retry.result_metadata or {})
+        meta["attempt"] = 2
+        meta["retry_of_run_id"] = first_meta.get("run_id")
+        meta["first_attempt_end_reason"] = first_meta.get("end_reason")
+        retry.result_metadata = meta
+        results[i] = retry
+        _log_finding(findings_log, entry, retry)
+        save_progress(results)
+        logger.info(
+            "[%s] retry → %s (first attempt: %s)",
+            entry.id, retry.predicted_label, first_meta.get("end_reason", "?"),
+        )
+    return len(failed)
+
+
 def run_one(
     dataset_name: str,
     approach_name: str,
@@ -912,10 +1046,17 @@ def run_one(
     llm_concurrency: int = 0,
     only_entries: set[str] | None = None,
     model: str | None = None,
+    retry_failed: bool = False,
 ) -> tuple[ApproachMetrics, list[BenchmarkResult]] | None:
     """Evaluate one (dataset, approach) pair with incremental checkpointing.
 
     Returns (metrics, all_results) or None when the pair was skipped.
+
+    With ``retry_failed`` (plan v3.3: "each failed run retried once"), every run of
+    this session that ended ``ERROR`` is run once more after the first pass, in a new
+    session, and its row is replaced. The first attempt is kept in
+    ``failed_first_attempts.jsonl`` so every failure stays reportable. The rule is the
+    same for every method; an unresolved run (``NMD``) is a result and is not retried.
 
     When ``only_entries`` is set, restrict execution to those entry IDs and
     drop any prior checkpoint rows for them so they are re-run from scratch
@@ -944,6 +1085,9 @@ def run_one(
         )
         return None
 
+    # Full dataset entries by ID, before resume trims ``entries`` to the rest: a
+    # failed row from an earlier session is retried on its real entry.
+    dataset_entries = {e.id: e for e in entries}
     prior_results: list[BenchmarkResult] = []
     processed_ids: set[str] = set()
 
@@ -1024,8 +1168,19 @@ def run_one(
 
     # Wall-clock anchor for this (dataset, approach) pair. Distinct from the
     # sum-of-per-entry `total_elapsed` so parallel runs report honest
-    # wall-time in summaries.
-    pair_wall_start = time.monotonic()
+    # wall-time in summaries. Rows kept from an earlier session bring that
+    # session's wall time with them (moved anchor), so a resumed pair reports
+    # the time of all its rows, not only of this session's.
+    carry_wall = bool(prior_results) and resume and not only_entries
+    if prior_results and only_entries:
+        logger.warning(
+            "%s × %s: --only-entries re-run keeps earlier rows; the pair's wall time covers "
+            "this session only (use a fresh --run-dir for capacity measurements)",
+            dataset_name, approach_name,
+        )
+    pair_wall_start = time.monotonic() - (
+        _checkpoint_wall_seconds(run_dir, dataset_name, approach_name) if carry_wall else 0.0
+    )
     findings_log = run_dir / "findings.jsonl"
     # Pre-allocate slots so completion order doesn't reshuffle output order.
     slots: list[BenchmarkResult | None] = [None] * len(entries)
@@ -1184,6 +1339,20 @@ def run_one(
             pool.shutdown(wait=True)
 
     all_results = prior_results + _completed_results()
+    if retry_failed and approach_name != "raw-sast":
+
+        def _save_retry_progress(rows: list[BenchmarkResult]) -> None:
+            partial = evaluate(rows, approach_name, dataset_name, nmd_handling)
+            partial.wall_seconds = time.monotonic() - pair_wall_start
+            _save_checkpoint(
+                run_dir, dataset_name, approach_name, rows, partial,
+                status="in_progress", total_expected=pair_total,
+            )
+
+        _retry_failed_once(
+            all_results, _evaluate, run_dir, dataset_name, approach_name, findings_log,
+            _save_retry_progress, dataset_entries,
+        )
     # Back-fill cost for DeepSeek V4 models LiteLLM can't price yet (benchmark-only
     # hard-coded prices; no-op for other models / rows LiteLLM already priced).
     deepseek_v4_cost.backfill(model or "", all_results)
@@ -1402,6 +1571,14 @@ def main() -> int:
         ),
     )
     parser.add_argument(
+        "--no-retry-failed",
+        action="store_true",
+        help=(
+            "Experiment runs (--repeats/--condition) retry every failed (ERROR) run "
+            "once after the first pass (plan v3.3); this turns that off."
+        ),
+    )
+    parser.add_argument(
         "--resume",
         action="store_true",
         help=(
@@ -1574,7 +1751,11 @@ def main() -> int:
     # harness default that differs from the fixed configuration: model, provider,
     # seed, iteration limit, forced choice, context requirement, NMD scoring.
     manifest_run = MANIFEST_DATASET in datasets
-    if (repeat_naming or manifest_run) and not args.dry_run:
+    # One predicate for everything that makes a run an experiment run: the
+    # configuration gate, the failed-run retry and what run_config records.
+    experiment_run = repeat_naming or manifest_run
+    retry_failed = experiment_run and not args.no_retry_failed and not args.dry_run
+    if experiment_run and not args.dry_run:
         errors, config_warnings = _experiment_config_problems(
             approaches,
             _parse_kv_options(args.approach_option),
@@ -1673,7 +1854,16 @@ def main() -> int:
         "cutoff_before": args.cutoff_before,
         "approach_options": _parse_kv_options(args.approach_option),
         "force_decision": args.force_decision,
+        # Parallelism of the run: a measured throughput (smoke day, plan v3.3
+        # section 6) only means something next to the sessions that produced it.
+        "jobs": args.jobs,
+        "llm_concurrency": args.llm_concurrency,
     }
+    current_config["retry_failed_once"] = retry_failed
+    if args.provider == "vertex":
+        current_config["vertex_num_retries"] = os.environ.get(
+            "VERTEXAI_NUM_RETRIES", str(DEFAULT_VERTEX_NUM_RETRIES)
+        )
     if repeat_naming:
         current_config["repeats"] = repeats
         current_config["condition"] = condition
@@ -1687,6 +1877,12 @@ def main() -> int:
         )
         return 2
     _save_run_config(run_dir, current_config)
+    _append_invocation(
+        run_dir,
+        current_config,
+        resume=args.resume,
+        only_entries=str(args.only_entries) if args.only_entries else None,
+    )
     if args.resume:
         _check_run_config_drift(run_dir, current_config)
 
@@ -1922,6 +2118,7 @@ def main() -> int:
                     llm_concurrency=args.llm_concurrency,
                     only_entries=only_entries_set,
                     model=args.model,
+                    retry_failed=retry_failed,
                 )
                 if result is not None:
                     metrics, results = result

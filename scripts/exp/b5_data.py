@@ -51,6 +51,8 @@ class Run:
     models_returned: tuple[str, ...] = ()
     record: Mapping[str, Any] | None = field(default=None, compare=False, hash=False)
     source_file: str = ""
+    # Set when this run replaced a failed first attempt (harness retry): that run's ID.
+    retry_of_run_id: str = ""
 
     @property
     def dismissed(self) -> bool:
@@ -175,6 +177,7 @@ def load_runs(paths: Iterable[Path], *, allow_partial: bool = False) -> list[Run
                     models_returned=tuple(str(m) for m in meta.get("models_returned") or ()),
                     record=record if isinstance(record, Mapping) else None,
                     source_file=file.name,
+                    retry_of_run_id=str(meta.get("retry_of_run_id") or ""),
                 )
             )
     return runs

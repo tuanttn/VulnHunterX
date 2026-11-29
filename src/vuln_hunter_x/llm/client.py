@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import random
 import re
 import threading
 import time
@@ -25,6 +26,62 @@ def _drop_litellm_aws_preload_warnings(record: logging.LogRecord) -> bool:
 
 
 logging.getLogger("LiteLLM").addFilter(_drop_litellm_aws_preload_warnings)
+
+
+_ADC_FILE_NAME = "application_default_credentials.json"
+
+
+def _credential_markers() -> list[str]:
+    """Strings that name an ADC credentials file, longest first.
+
+    google-auth puts the path into some of its error messages. Covered: the file named
+    by GOOGLE_APPLICATION_CREDENTIALS and gcloud's default ADC location (used when the
+    variable is unset), each in both slash styles and by file name."""
+    paths = [(os.environ.get("GOOGLE_APPLICATION_CREDENTIALS") or "").strip()]
+    gcloud_dir = (
+        os.path.join(os.environ.get("APPDATA", ""), "gcloud")
+        if os.name == "nt"
+        else os.path.join(os.path.expanduser("~"), ".config", "gcloud")
+    )
+    paths.append(os.path.join(gcloud_dir, _ADC_FILE_NAME))
+    markers = {_ADC_FILE_NAME}
+    for path in filter(None, paths):
+        markers |= {path, path.replace("\\", "/"), path.replace("/", "\\"), os.path.basename(path)}
+    return sorted((m for m in markers if m), key=len, reverse=True)
+
+
+def _redact_credentials(text: str) -> str:
+    """Replace every known ADC path, and any whole path ending in a known ADC file name.
+
+    A path that is neither configured nor gcloud's default still ends in a known file
+    name; the whole token (drive, folders, user name included) is removed, not only the
+    file name."""
+    markers = _credential_markers()
+    # 1. Known full paths (they may contain spaces), longest first.
+    for marker in markers:
+        if "/" in marker or "\\" in marker:
+            text = text.replace(marker, "<credentials file>")
+    # 2. Any other path token ending in a known file name, taken whole (no whitespace
+    #    or quotes), so its folders and user name go with the name.
+    names = {os.path.basename(m.replace("\\", "/")) for m in markers}
+    for name in sorted((n for n in names if n), key=len, reverse=True):
+        text = re.sub(r"[^\s'\"<>]*" + re.escape(name), "<credentials file>", text)
+    return text
+
+
+def _redact_litellm_credentials(record: logging.LogRecord) -> bool:
+    """Keep the ADC file name out of LiteLLM's own log lines (and their tracebacks)."""
+    markers = _credential_markers()
+    message = record.getMessage()
+    if any(m in message for m in markers) or _redact_credentials(message) != message:
+        record.msg, record.args = _redact_credentials(message), None
+    if record.exc_info and any(m in str(record.exc_info[1]) for m in markers):
+        record.exc_info, record.exc_text = None, None
+        record.msg = f"{record.msg} (traceback withheld: it names the credentials file)"
+    return True
+
+
+logging.getLogger("LiteLLM").addFilter(_redact_litellm_credentials)
 
 import litellm  # must follow the logger filter above
 
@@ -45,7 +102,12 @@ from vuln_hunter_x.core.constants import (
     DEFAULT_LLM_SEED,
     DEFAULT_LLM_TEMPERATURE,
     DEFAULT_OLLAMA_BASE_URL,
+    DEFAULT_VERTEX_LOCATION,
+    DEFAULT_VERTEX_NUM_RETRIES,
     PROMPT_RETRY_MAX_TOKENS,
+    VERTEX_RETRY_AFTER_MAX_SECONDS,
+    VERTEX_RETRY_BASE_SECONDS,
+    VERTEX_RETRY_MAX_SECONDS,
 )
 from vuln_hunter_x.core.types import Finding, GuidedQuestions, Verdict
 from vuln_hunter_x.core.validation import openai_compat_kwargs
@@ -124,9 +186,75 @@ def _extract_cached_input_tokens(usage: Any) -> int:
     return int(cached or 0)
 
 
+def _vertex_target_from_env() -> tuple[str, str]:
+    """Return the ``(project, location)`` a ``vertex`` client calls.
+
+    Project: ``VERTEXAI_PROJECT`` (LiteLLM's name), else ``GOOGLE_CLOUD_PROJECT``.
+    It is required because an impersonated or user ADC file carries no project,
+    and a guessed project would bill and log the calls somewhere else.
+    Location: ``VERTEXAI_LOCATION``, else ``global``.
+    """
+    project = (
+        os.environ.get("VERTEXAI_PROJECT") or os.environ.get("GOOGLE_CLOUD_PROJECT") or ""
+    ).strip()
+    if not project:
+        raise ValueError(
+            "provider 'vertex' needs a Google Cloud project: set VERTEXAI_PROJECT "
+            "(or GOOGLE_CLOUD_PROJECT). Credentials come from Application Default "
+            "Credentials (GOOGLE_APPLICATION_CREDENTIALS)."
+        )
+    location = (os.environ.get("VERTEXAI_LOCATION") or "").strip() or DEFAULT_VERTEX_LOCATION
+    return project, location
+
+
+def _vertex_num_retries_from_env() -> int:
+    raw = (os.environ.get("VERTEXAI_NUM_RETRIES") or "").strip()
+    if not raw:
+        return DEFAULT_VERTEX_NUM_RETRIES
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"VERTEXAI_NUM_RETRIES={raw!r} is not an integer") from exc
+    if value < 0:
+        raise ValueError(f"VERTEXAI_NUM_RETRIES={value} is negative")
+    return value
+
+
+class VertexCallError(RuntimeError):
+    """A failed Vertex call, reduced to the error type and HTTP status.
+
+    The original message is withheld: google-auth errors can name the local
+    credentials file, and provider error bodies can echo request data. Callers
+    store ``str(exc)`` in verdict reasoning and result files, so only this short
+    form may leave the client. The text keeps the ``litellm.<Type>`` shape the
+    report's error classifier reads."""
+
+    def __init__(self, original: Exception) -> None:
+        self.original_type = type(original).__name__
+        self.status_code = getattr(original, "status_code", None)
+        status = f"HTTP {self.status_code}" if self.status_code else "no HTTP status"
+        super().__init__(
+            f"litellm.{self.original_type} ({status}); details withheld by the vertex client"
+        )
+
+
+def _is_transient_error(exc: Exception) -> bool:
+    """Errors worth another attempt: throttling, server-side and network failures."""
+    transient = (
+        litellm.RateLimitError,
+        litellm.APIConnectionError,
+        litellm.Timeout,
+        litellm.InternalServerError,
+        litellm.ServiceUnavailableError,
+        litellm.BadGatewayError,
+    )
+    return isinstance(exc, transient)
+
+
 class LLMClient:
     """
-    Unified LLM client using LiteLLM for OpenAI, Anthropic, Ollama, DeepSeek, and Gemini.
+    Unified LLM client using LiteLLM for OpenAI, Anthropic, Ollama, DeepSeek, Gemini
+    and Vertex AI.
 
     Uses LLM mode only (multi-turn with context expansion).
     """
@@ -151,7 +279,7 @@ class LLMClient:
 
         Args:
             provider: LLM provider ("openai", "anthropic", "ollama",
-                "deepseek", or "gemini").
+                "deepseek", "gemini", or "vertex").
             model: Model name (e.g. "gpt-4o", "claude-sonnet-4-20250514").
             temperature: Sampling temperature for LLM responses. ``None``
                 sends no temperature, so the service default applies.
@@ -203,6 +331,8 @@ class LLMClient:
 
         # Configure provider-specific settings
         self._is_ollama_cloud = False
+        # Client-side, logged retries (provider "vertex"); None = LiteLLM retries.
+        self._visible_retries: int | None = None
         if provider == "ollama":
             ollama_base = os.environ.get("OLLAMA_API_BASE", "").strip()
             # Ollama Cloud (ollama.com) uses bearer-auth chat-completions; local
@@ -241,6 +371,18 @@ class LLMClient:
             # GEMINI_API_KEY (GOOGLE_API_KEY fallback) — NOT left to LiteLLM's
             # auto-read, whose precedence is GOOGLE-first and would invert ours.
             self.model = "gemini/" + self.model
+        elif provider == "vertex":
+            # Vertex AI via LiteLLM's native vertex_ai/ route (MaaS partner
+            # models such as deepseek-ai/...-maas, Claude, Gemini). Auth is
+            # Application Default Credentials only: google-auth reads
+            # GOOGLE_APPLICATION_CREDENTIALS (or the gcloud ADC file) itself;
+            # this client never opens, copies or logs a credentials file.
+            if not self.model.startswith("vertex_ai/"):
+                self.model = "vertex_ai/" + self.model
+            self._vertex_project, self._vertex_location = _vertex_target_from_env()
+            # Retried here, not inside LiteLLM, so each attempt is logged.
+            self._visible_retries = _vertex_num_retries_from_env()
+        self._sleep = time.sleep
 
         # Build key pool only when there's something to rotate. A single key
         # is stashed on the client and sent directly. Ollama Cloud and Gemini
@@ -335,6 +477,12 @@ class LLMClient:
             kwargs["api_base"] = api_base
         if api_key:
             kwargs["api_key"] = api_key
+        if self.provider == "vertex":
+            # No ``vertex_credentials``: LiteLLM then falls back to
+            # google.auth.default(), i.e. ADC, which also handles
+            # impersonated-service-account files.
+            kwargs["vertex_project"] = self._vertex_project
+            kwargs["vertex_location"] = self._vertex_location
         if self.provider == "ollama" and self._is_ollama_cloud:
             kwargs["api_base"] = os.environ["OLLAMA_API_BASE"].rstrip("/")
         if self._key_pool is not None:
@@ -343,7 +491,7 @@ class LLMClient:
                 kwargs["api_key"] = pooled
         elif self._single_key:
             kwargs["api_key"] = self._single_key
-        if self.num_retries and self._key_pool is None:
+        if self.num_retries and self._key_pool is None and self._visible_retries is None:
             # LiteLLM retries RateLimitError / APIConnectionError / Timeout /
             # InternalServerError with exponential backoff and honors Retry-After.
             # When the pool is active our wrapper rotates keys instead, so we
@@ -392,6 +540,9 @@ class LLMClient:
         Every model call of this client passes here, so the log has one line
         per call (including a retry after a rejected ``response_format``,
         which is recorded as part of the same call)."""
+        retries = getattr(self, "_visible_retries", None)
+        if retries is not None:
+            return self._completion_with_visible_retries(kwargs, retries)
         if getattr(self, "call_logger", None) is None:
             return self._completion_dispatch(kwargs)
         start = time.monotonic()
@@ -403,12 +554,74 @@ class LLMClient:
         self._log_call(kwargs, response, time.monotonic() - start)
         return response
 
+    def _completion_with_visible_retries(self, kwargs: dict, retries: int) -> Any:
+        """Run one completion with up to ``retries`` retries of a transient error.
+
+        Every attempt is its own call-log line with ``attempt`` and ``max_attempts``,
+        so throttling shows up in the log instead of only as a longer latency.
+        The wait honours a numeric ``Retry-After`` up to
+        VERTEX_RETRY_AFTER_MAX_SECONDS (an HTTP-date value is not parsed and falls
+        back to the backoff); otherwise it doubles from VERTEX_RETRY_BASE_SECONDS up
+        to VERTEX_RETRY_MAX_SECONDS. Up to one second of jitter keeps parallel
+        sessions from retrying in step. A non-transient error ends the call at once.
+        The final error is raised as :class:`VertexCallError` (type and status only)."""
+        max_attempts = retries + 1
+        for attempt in range(1, max_attempts + 1):
+            start = time.monotonic()
+            try:
+                response = self._completion_dispatch(kwargs)
+            except Exception as exc:
+                if getattr(self, "call_logger", None) is not None:
+                    self._log_call(
+                        kwargs,
+                        None,
+                        time.monotonic() - start,
+                        error=exc,
+                        attempt=attempt,
+                        max_attempts=max_attempts,
+                    )
+                if attempt >= max_attempts or not _is_transient_error(exc):
+                    # ``from None``: the chained original would carry its message
+                    # into every traceback that logs this error.
+                    raise VertexCallError(exc) from None
+                hinted = extract_retry_after(exc, default=-1.0)
+                if hinted >= 0:
+                    # The server's own wait, honoured up to its separate cap.
+                    delay = min(VERTEX_RETRY_AFTER_MAX_SECONDS, hinted)
+                else:
+                    delay = min(
+                        VERTEX_RETRY_MAX_SECONDS, VERTEX_RETRY_BASE_SECONDS * 2 ** (attempt - 1)
+                    )
+                delay += random.uniform(0.0, 1.0)
+                logger.warning(
+                    "%s on %s (attempt %d/%d); retrying in %.1fs",
+                    type(exc).__name__,
+                    self.model,
+                    attempt,
+                    max_attempts,
+                    delay,
+                )
+                self._sleep(delay)
+                continue
+            if getattr(self, "call_logger", None) is not None:
+                self._log_call(
+                    kwargs,
+                    response,
+                    time.monotonic() - start,
+                    attempt=attempt,
+                    max_attempts=max_attempts,
+                )
+            return response
+        raise AssertionError("unreachable")  # pragma: no cover
+
     def _log_call(
         self,
         kwargs: dict,
         response: Any,
         latency_s: float,
         error: Exception | None = None,
+        attempt: int | None = None,
+        max_attempts: int | None = None,
     ) -> None:
         """Write one call record. Never raises: a logging failure must not fail
         the verification, but it is reported loudly."""
@@ -438,6 +651,10 @@ class LLMClient:
             },
             "litellm_cache_enabled": getattr(litellm, "cache", None) is not None,
         }
+        if attempt is not None:
+            # Client-side retries (provider "vertex"): one line per attempt.
+            record["attempt"] = attempt
+            record["max_attempts"] = max_attempts
         # With ``drop_params`` litellm removes parameters the model does not
         # support without telling the caller. List the sent parameters that are
         # absent from litellm's own supported list for this model, so a run that
