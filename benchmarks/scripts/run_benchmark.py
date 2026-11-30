@@ -556,7 +556,7 @@ def _save_run_config(run_dir: Path, config: dict) -> None:
 INVOCATIONS_LOG = "invocations.jsonl"
 _INVOCATION_KEYS = (
     "model", "provider", "approaches", "approach_options", "condition", "repeats",
-    "jobs", "llm_concurrency", "retry_failed_once", "vertex_num_retries", "max_iterations",
+    "first_repeat", "jobs", "llm_concurrency", "retry_failed_once", "vertex_num_retries", "max_iterations",
     "resume", "only_entries",
 )
 
@@ -1629,6 +1629,19 @@ def main() -> int:
         ),
     )
     parser.add_argument(
+        "--first-repeat",
+        type=int,
+        default=1,
+        metavar="K",
+        help=(
+            "Number of the first repeat of --repeats (default 1): run repeats K .. "
+            "K+N-1, named _r<K> .. _r<K+N-1>. With --repeats 1 it runs a single "
+            "named repeat, so the runs of two variants can alternate in time "
+            "(enforced r1, prompt-only r1, enforced r2, ...) instead of one "
+            "variant running all its repeats before the other starts."
+        ),
+    )
+    parser.add_argument(
         "--condition",
         default=None,
         metavar="LABEL",
@@ -1706,6 +1719,11 @@ def main() -> int:
     if repeat_naming and args.iteration_sweep:
         parser.error("--repeats/--condition cannot be combined with --iteration-sweep")
     repeats = args.repeats or 1
+    first_repeat = args.first_repeat
+    if first_repeat < 1:
+        parser.error("--first-repeat must be at least 1")
+    if first_repeat != 1 and not repeat_naming:
+        parser.error("--first-repeat needs --repeats or --condition (repeat names)")
     condition = args.condition or "full"
 
     # Determine datasets and approaches via the registries.
@@ -1866,6 +1884,7 @@ def main() -> int:
         )
     if repeat_naming:
         current_config["repeats"] = repeats
+        current_config["first_repeat"] = first_repeat
         current_config["condition"] = condition
     current_config["model_client"] = _model_client_info()
     if current_config["model_client"]["litellm_cache_enabled"] and not args.dry_run:
@@ -2042,7 +2061,7 @@ def main() -> int:
                 (approach_name, max_iters, repeat)
                 for approach_name in approaches
                 for max_iters in iteration_values
-                for repeat in range(1, repeats + 1)
+                for repeat in range(first_repeat, first_repeat + repeats)
             ]
             for approach_name, max_iters, repeat in run_plan:
                 effective_name = (

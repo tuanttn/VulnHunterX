@@ -209,6 +209,17 @@ def test_execute_needs_credentials_env_and_project(world, monkeypatch):
     assert any("must be global" in p for p in sr.preflight_problems(_args(world, execute=True)))
 
 
+def test_a_credentials_override_is_refused_and_its_value_never_printed(world, monkeypatch):
+    monkeypatch.setenv("VERTEXAI_CREDENTIALS", "secret-override-value")
+    problems = sr.preflight_problems(_args(world, execute=True))
+    assert any("VERTEXAI_CREDENTIALS is set" in p for p in problems)
+    assert not any("secret-override-value" in p for p in problems)
+    assert not any(
+        "VERTEXAI_CREDENTIALS" in p
+        for p in sr.preflight_problems(_args(world, execute=True, dry_run=True))
+    )
+
+
 def test_the_smoke_list_is_validated_against_seed_manifests_and_hash(world):
     assert len(sr.validate_smoke_list(_args(world))) == 20
     with pytest.raises(sr.SmokeError, match="does not draw this list"):
@@ -333,6 +344,16 @@ def test_sums_detect_a_changed_or_missing_file(tmp_path):
     (d / "a.json").write_text("changed", encoding="utf-8")
     (d / "sub" / "b.jsonl").unlink()
     assert sorted(sr.verify_sums(d)) == ["differs: a.json", "missing: sub/b.jsonl"]
+
+
+def test_strict_verification_flags_a_file_that_was_added_after_hashing(tmp_path):
+    d = tmp_path / "run"
+    d.mkdir()
+    (d / "a.json").write_text("1", encoding="utf-8")
+    sr.write_sums(d)
+    (d / "late.json").write_text("2", encoding="utf-8")
+    assert sr.verify_sums(d) == []  # a backup may hold more
+    assert sr.verify_sums(d, strict=True) == ["not listed: late.json"]
 
 
 def test_sums_refuse_paths_outside_the_directory(tmp_path):

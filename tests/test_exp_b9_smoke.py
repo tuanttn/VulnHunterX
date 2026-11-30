@@ -828,7 +828,36 @@ def test_a_pair_run_again_without_resume_is_detected():
             "condition": "full",
         }
     )
-    assert cap.rerun_pairs(invs) == ["vulnhunterx-repo/auto/full"]
+    assert cap.rerun_pairs(invs) == ["vulnhunterx-repo/auto/full/r1"]
+
+
+def test_interleaved_single_repeat_invocations_are_not_reruns():
+    def inv(route, first, **extra):
+        return {"approaches": ["vulnhunterx-repo"], "approach_options": {"route": route},
+                "condition": "full", "repeats": 1, "first_repeat": first, **extra}  # fmt: skip
+
+    # enforced r1, prompt-only r1, enforced r2, prompt-only r2: all different repeats
+    invs = [inv("auto", 1), inv("prompt-only", 1), inv("auto", 2), inv("prompt-only", 2)]
+    assert cap.rerun_pairs(invs) == []
+    # the same repeat run again without --resume is a re-run; a resume of it is not
+    assert cap.rerun_pairs([*invs, inv("auto", 2)]) == ["vulnhunterx-repo/auto/full/r2"]
+    assert cap.rerun_pairs([*invs, inv("auto", 2, resume=True)]) == []
+    # an invocation of 3 repeats covers r1..r3, so r2 afterwards is a re-run
+    assert cap.rerun_pairs([{**inv("auto", 1), "repeats": 3}, inv("auto", 2)]) == [
+        "vulnhunterx-repo/auto/full/r2"
+    ]
+
+
+def test_resume_together_with_only_entries_is_a_rerun_of_the_listed_rows():
+    def inv(**extra):
+        return {"approaches": ["vulnhunterx-repo"], "approach_options": {"route": "auto"},
+                "condition": "full", "repeats": 1, "first_repeat": 2, **extra}  # fmt: skip
+
+    # the harness drops and runs again the rows named by --only-entries, even with --resume
+    assert cap.rerun_pairs([inv(), inv(resume=True, only_entries="ids.txt")]) == [
+        "vulnhunterx-repo/auto/full/r2"
+    ]
+    assert cap.rerun_pairs([inv(), inv(resume=True)]) == []
 
 
 def test_freeze_instrument_check_audits_the_calls_of_a_replaced_first_attempt():

@@ -109,13 +109,14 @@ class Invocation:
     run_dir: Path
     argv: tuple[str, ...]
     runs: int
+    first_repeat: int = 1
 
     def checkpoint_names(self) -> list[str]:
         """Checkpoint files this cell writes (``run_benchmark._checkpoint_path`` naming)."""
         parts = [self.route] if self.route else []
         return [
             f"{DATASET}_{self.approach}_{'_'.join([*parts, self.condition, f'r{k}'])}_results.json"
-            for k in range(1, self.repeats + 1)
+            for k in range(self.first_repeat, self.first_repeat + self.repeats)
         ]
 
 
@@ -136,8 +137,12 @@ def build_invocation(
     output_dir: Path,
     model: str,
     dry_run: bool,
+    first_repeat: int = 1,
 ) -> Invocation:
-    """The ``run_benchmark.py`` argument list of one (method, condition) cell."""
+    """The ``run_benchmark.py`` argument list of one (method, condition) cell.
+
+    ``first_repeat`` above 1 runs repeats ``first_repeat`` to ``first_repeat + repeats - 1``
+    (used to alternate two variants in time); the argument is left out when it is 1."""
     cell_manifest = manifest_mc if condition == "misleading-comment" else manifest
     argv: list[str] = [
         "--dataset", DATASET,
@@ -156,6 +161,8 @@ def build_invocation(
         "--anchor", "none",
         "--quiet",
     ]  # fmt: skip
+    if first_repeat != 1:
+        argv += ["--first-repeat", str(first_repeat)]
     options = list(COMMON_SAMPLING)
     if approach == "vulnhunterx-repo":
         assert route is not None
@@ -169,7 +176,15 @@ def build_invocation(
     if dry_run:
         argv.append("--dry-run")
     return Invocation(
-        method, approach, route, repeats, condition, run_dir, tuple(argv), repeats * n_alerts
+        method,
+        approach,
+        route,
+        repeats,
+        condition,
+        run_dir,
+        tuple(argv),
+        repeats * n_alerts,
+        first_repeat,
     )
 
 
@@ -294,6 +309,10 @@ def preflight_problems(args: argparse.Namespace) -> list[str]:
             problems.append("GOOGLE_APPLICATION_CREDENTIALS does not name an existing file")
         if not os.environ.get("VERTEXAI_PROJECT"):
             problems.append("VERTEXAI_PROJECT is not set")
+        if os.environ.get("VERTEXAI_CREDENTIALS"):
+            problems.append(
+                "VERTEXAI_CREDENTIALS is set: it would override the approved ADC file; unset it"
+            )
         if os.environ.get("VERTEXAI_LOCATION", "global") != "global":
             problems.append(
                 "VERTEXAI_LOCATION must be global (the only location with quota, day 9 check)"
@@ -341,8 +360,11 @@ def write_sums(directory: Path) -> Path:
     return out
 
 
-def verify_sums(directory: Path) -> list[str]:
-    """Files of ``directory`` that are missing, differ, or point outside it."""
+def verify_sums(directory: Path, *, strict: bool = False) -> list[str]:
+    """Files of ``directory`` that are missing, differ, or point outside it.
+
+    With ``strict`` a file that the sums do not list is a problem too: the directory
+    is then exactly what was hashed (a backup may hold more, a finished round may not)."""
     sums = directory / SUMS_FILE
     if sums.is_symlink():
         return [f"{sums} is a link"]
@@ -350,6 +372,7 @@ def verify_sums(directory: Path) -> list[str]:
         return [f"{sums} not found"]
     root = directory.resolve()
     bad = []
+    listed: set[str] = set()
     for line in sums.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
@@ -357,6 +380,7 @@ def verify_sums(directory: Path) -> list[str]:
         if not sep:
             bad.append(f"malformed line: {line[:80]}")
             continue
+        listed.add(Path(rel).as_posix())
         rel_path = Path(rel)
         path = directory / rel_path
         # Every component, not only the file: a linked directory could point anywhere.
@@ -371,20 +395,36 @@ def verify_sums(directory: Path) -> list[str]:
             bad.append(f"missing: {rel}")
         elif hashlib.sha256(path.read_bytes()).hexdigest() != digest:
             bad.append(f"differs: {rel}")
+    if strict:
+        for path in sorted(p for p in directory.rglob("*") if p.is_file() and p.name != SUMS_FILE):
+            rel = path.relative_to(directory).as_posix()
+            if rel not in listed:
+                bad.append(f"not listed: {rel}")
     return bad
 
 
 def _git(*cmd: str) -> bytes:
+    """Output of a git command; a failure is an error, never an empty answer.
+
+    An empty answer would read as "no commit and no change", that is, as a clean tree."""
     try:
-        return subprocess.run(
+        proc = subprocess.run(
             ["git", *cmd], cwd=REPO_ROOT, capture_output=True, timeout=60, check=False
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        return b""
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SmokeError(f"git {cmd[0]} could not run: {type(exc).__name__}") from exc
+    if proc.returncode != 0:
+        raise SmokeError(f"git {cmd[0]} failed (exit code {proc.returncode})")
+    return proc.stdout
 
 
 def code_state() -> dict[str, Any]:
-    """Commit plus hashes that identify uncommitted code: the diff and untracked files."""
+    """Commit plus hashes that identify uncommitted code: the diff and untracked files.
+
+    Raises :class:`SmokeError` when git cannot say what the code is."""
+    commit = _git("rev-parse", "HEAD").decode().strip()
+    if not commit:
+        raise SmokeError("git gave no commit for HEAD")
     untracked = [
         p
         for p in _git("ls-files", "--others", "--exclude-standard", "--", *CODE_ROOTS)
@@ -393,7 +433,7 @@ def code_state() -> dict[str, Any]:
         if p.strip()
     ]
     return {
-        "commit": _git("rev-parse", "HEAD").decode().strip(),
+        "commit": commit,
         "diff_sha256": hashlib.sha256(
             _git("diff", "HEAD", "--binary", "--", *CODE_ROOTS)
         ).hexdigest(),
@@ -468,7 +508,8 @@ def execute(plan: Sequence[Invocation], ids: Sequence[str], args: argparse.Names
                 problems += check_cell(inv, ids, args.max_failed_share)
             _progress(
                 inv.run_dir,
-                {"method": inv.method, "condition": inv.condition, "started_at": started,
+                {"method": inv.method, "condition": inv.condition,
+                 "first_repeat": inv.first_repeat, "started_at": started,
                  "ended_at": dt.datetime.now(tz=dt.UTC).isoformat(), "returncode": rc,
                  "problems": problems},
             )  # fmt: skip
@@ -534,7 +575,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if taken:
             print(f"b9_smoke_run: run directories already in use: {taken}", file=sys.stderr)
             return 2
-    record = plan_record(args, plan, ids)
+    try:
+        record = plan_record(args, plan, ids)
+    except SmokeError as exc:
+        print(f"b9_smoke_run: cannot identify the code: {exc}", file=sys.stderr)
+        return 2
     text = json.dumps(record, indent=2) + "\n"
     args.results_root.mkdir(parents=True, exist_ok=True)
     now = dt.datetime.now(tz=dt.UTC).strftime("%Y%m%dT%H%M%SZ")

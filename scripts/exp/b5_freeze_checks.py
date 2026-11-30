@@ -26,7 +26,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -54,6 +54,8 @@ def _lt(x: float, y: float) -> bool:
 
 
 REPOSITORY_METHODS = ("enforced", "prompt_only", "no_requirements")
+# ``decision_source`` of a run the engine ended before any model call (engine.py).
+STRUCTURAL_GATE = "structural_gate"
 ON_FAIL = {
     "instrument": "do not start the test runs until it passes",
     "coverage": "fix the selectors or B2, and run the affected pilot alerts again",
@@ -104,6 +106,7 @@ def instrument(runs: Iterable[Run], call_records: Sequence[Mapping[str, Any]] | 
     problems: list[str] = []
     repo_runs = [r for r in runs if r.method in REPOSITORY_METHODS]
     counted = failed_runs = 0
+    gated: list[Run] = []
     for r in repo_runs:
         if not r.run_id:
             problems.append(f"{r.method}/{r.condition}/r{r.repeat}/{r.alert_id}: no run id")
@@ -111,6 +114,15 @@ def instrument(runs: Iterable[Run], call_records: Sequence[Mapping[str, Any]] | 
             failed_runs += 1  # a failed run may have made no model call; it is counted, not hidden
             continue
         counted += 1
+        if r.decision_source == STRUCTURAL_GATE and r.predicted == "NMD":
+            # The engine abstains before any model call when it cannot place the reported
+            # construct in the source (an honest Needs-More-Data, never a dismissal). Such
+            # a run has no call and no returned model ID by design: it is listed in the
+            # result, not hidden and not failed, and its context path is still required.
+            gated.append(r)
+            if not r.has_context_path:
+                problems.append(f"{r.method}/{r.condition}/r{r.repeat}/{r.alert_id}: no real context path")
+            continue
         if not r.models_returned:
             problems.append(f"{r.method}/{r.condition}/r{r.repeat}/{r.alert_id}: no returned model id")
         if not r.has_context_path:
@@ -142,9 +154,23 @@ def instrument(runs: Iterable[Run], call_records: Sequence[Mapping[str, Any]] | 
         if not any(k in usage for k in ("total_tokens", "input_tokens", "output_tokens")):
             problems.append(f"call {i}: no tokens")
     checked = call_records is not None and logged > 0
+    if checked:
+        # Every run that did not fail made at least one model call; a log that lacks the
+        # calls of some runs (truncated, or one file missing) must not pass for the rest.
+        called = {
+            rec.get("run_id")
+            for rec in call_records or []
+            if rec.get("run_id") and not rec.get("error") and not rec.get("phase")
+        }
+        for r in repo_runs:
+            if r in gated:
+                continue
+            if r.run_id and r.predicted != PRED_FAILED and r.run_id not in called:
+                problems.append(f"{r.method}/{r.condition}/r{r.repeat}/{r.alert_id}: no logged model call")
     return {"check": "instrument", "passed": checked and not problems,
             "status": "checked" if checked else "NOT CHECKED: no call log records of the pilot runs",
             "runs_checked": counted, "failed_runs_skipped": failed_runs, "calls_checked": logged,
+            "structural_gate_runs": dict(sorted(Counter(r.method for r in gated).items())),
             "failed_calls": failed_calls, "preflight_probes_skipped": probes,
             "problems": problems[:50], "problem_count": len(problems), "on_fail": ON_FAIL["instrument"]}
 
@@ -179,15 +205,25 @@ def decided_share(ix: Mapping, genuine: Sequence[str], false_alarms: Sequence[st
 
     everyone = [*genuine, *false_alarms]
     pooled = judge(everyone, false_alarms)
+    small_families = [f for f in families if fa_count[f] < fc["pooled_when_false_alarms_below"]]
     per: dict[str, Any] = {}
     for f in families:
         mine = [a for a in everyone if family_of.get(a, "unknown") == f]
         mine_fa = [a for a in false_alarms if family_of.get(a, "unknown") == f]
-        small = fa_count[f] < fc["pooled_when_false_alarms_below"]
-        per[f] = {"development_false_alarms": fa_count[f], "judged_on": "pooled" if small else "family",
-                  **(pooled if small else judge(mine, mine_fa))}
-    return {"check": "decided_share", "passed": bool(per) and all(v["passes"] for v in per.values()),
+        # Reported next to the result: each family's own numbers and false-alarm count.
+        per[f] = {"development_false_alarms": fa_count[f],
+                  "judged_on": "pooled" if small_families else "family", **judge(mine, mine_fa)}
+    # Plan v3.3 section 2: when a family has fewer than 20 development false alarms, the
+    # check is computed on the three families pooled (one verdict), and that family's count
+    # is reported next to it. Otherwise each family is judged on its own.
+    if small_families:
+        passed = bool(per) and pooled["passes"]
+    else:
+        passed = bool(per) and all(v["passes"] for v in per.values())
+    return {"check": "decided_share", "passed": passed,
             "thresholds": {"decided_share_min": fc["decided_share_min"], "far_ratio_min": fc["decided_far_ratio_min"]},
+            "judged_on": "pooled" if small_families else "family",
+            "pooled_because": {f: fa_count[f] for f in small_families},
             "pooled": pooled, "families": per, "on_fail": ON_FAIL["decided_share"]}
 
 

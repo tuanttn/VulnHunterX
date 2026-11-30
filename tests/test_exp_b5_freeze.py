@@ -404,8 +404,38 @@ def test_a_family_with_few_false_alarms_is_judged_on_the_pooled_families():
     g = sorted(a for a, r in (manifest | few_manifest).items() if r["label"] == "genuine")
     f = sorted(a for a, r in (manifest | few_manifest).items() if r["label"] == "false_alarm")
     out = fc.decided_share(ix, g, f, fam, CFG, 3)
+    # One family has fewer than 20 false alarms: the check is computed pooled, for every
+    # family, and the small family's count is reported next to it (plan v3.3 section 2).
+    assert out["judged_on"] == "pooled" and out["pooled_because"] == {"cmdi": 5}
     assert out["families"]["cmdi"]["judged_on"] == "pooled" and out["families"]["cmdi"]["development_false_alarms"] == 5
-    assert out["families"]["sqli"]["judged_on"] == "family"
+    assert out["families"]["sqli"]["judged_on"] == "pooled" and out["families"]["sqli"]["development_false_alarms"] == 40
+
+
+def _two_families(sqli_decided, cmdi_dismiss_fa=5):
+    sqli_runs, sqli_manifest = _full_runs(10, 20, 40, family="sqli", decided=sqli_decided)
+    cmdi_runs, cmdi_manifest = _full_runs(cmdi_dismiss_fa, 5, 5, family="cmdi")
+    cmdi_runs = [Run("c" + r.alert_id, r.label, r.method, r.condition, r.repeat, r.predicted) for r in cmdi_runs]
+    manifest = sqli_manifest | {"c" + a: v for a, v in cmdi_manifest.items()}
+    fam = {a: r["family"] for a, r in manifest.items()}
+    g = sorted(a for a, r in manifest.items() if r["label"] == "genuine")
+    f = sorted(a for a, r in manifest.items() if r["label"] == "false_alarm")
+    return an.index_runs([*sqli_runs, *cmdi_runs]), g, f, fam
+
+
+def test_the_pooled_verdict_decides_when_a_family_is_small_even_if_a_large_family_alone_fails():
+    ix, g, f, fam = _two_families(sqli_decided=False)  # sqli alone: 40 of 60 decided = 67% < 70%
+    out = fc.decided_share(ix, g, f, fam, CFG, 3)
+    assert out["families"]["sqli"]["decided_share"] == pytest.approx(40 / 60)
+    assert out["families"]["sqli"]["passes"] is False  # reported, not decisive
+    assert out["pooled"]["decided_share"] == pytest.approx(65 / 85) and out["pooled"]["passes"] is True
+    assert out["passed"] is True and out["judged_on"] == "pooled"
+
+
+def test_without_a_small_family_every_family_must_pass_on_its_own():
+    ix, g, f, fam = _two_families(sqli_decided=False)
+    fam = {a: "sqli" for a in fam}  # one family of 45 false alarms: no pooling trigger
+    out = fc.decided_share(ix, g, f, fam, CFG, 3)
+    assert out["judged_on"] == "family" and out["pooled_because"] == {}
 
 
 def test_coverage_is_per_family_and_needs_ninety_percent():
@@ -444,6 +474,37 @@ def test_instrument_needs_run_id_model_id_and_a_real_context_path():
     assert out["passed"] is True and out["failed_runs_skipped"] == 1
     single = Run("a", "TP", "single_call", "full", 1, "TP")
     assert fc.instrument([single, _good_run()], calls)["passed"] is True  # not a repository-mode method
+
+
+def test_instrument_needs_a_logged_call_for_every_run_that_did_not_fail():
+    runs = [_good_run("r1"), _good_run("r2"), _good_run("r3")]
+    # A log that holds the calls of only one run must not pass for the others.
+    out = fc.instrument(runs, [_call("r1")])
+    assert out["passed"] is False and out["problem_count"] == 2
+    assert all("no logged model call" in p for p in out["problems"])
+    assert fc.instrument(runs, [_call("r1"), _call("r2"), _call("r3")])["passed"] is True
+    # A run whose only call failed made no successful call: it needs another one.
+    failed_only = _call("r2", model_returned=None, error={"type": "Timeout"})
+    del failed_only["usage"]
+    out = fc.instrument(runs, [_call("r1"), failed_only, _call("r3")])
+    assert out["passed"] is False and "no logged model call" in out["problems"][0]
+    # A run that failed is excused; so is a call that belongs to a preflight probe only.
+    failed_run = Run("a", "TP", "enforced", "full", 1, "ERROR", run_id="r9")
+    assert fc.instrument([_good_run("r1"), failed_run], [_call("r1")])["passed"] is True
+
+
+def test_a_structural_gate_abstention_has_no_call_by_design_and_is_listed():
+    """The engine ends such a run as an honest Needs-More-Data before any model call."""
+    gate = Run("a", "TP", "enforced", "full", 1, "NMD", run_id="gate", has_context_path=True,
+               decision_source="structural_gate")  # fmt: skip
+    out = fc.instrument([_good_run("r1"), gate], [_call("r1")])
+    assert out["passed"] is True and out["structural_gate_runs"] == {"enforced": 1}
+    # It still needs its context path, and only an NMD qualifies: a gate run that claims a verdict does not.
+    no_ctx = Run("a", "TP", "enforced", "full", 1, "NMD", run_id="gate", decision_source="structural_gate")
+    assert fc.instrument([_good_run("r1"), no_ctx], [_call("r1")])["passed"] is False
+    claims = Run("a", "TP", "enforced", "full", 1, "FP", run_id="gate", has_context_path=True,
+                 decision_source="structural_gate")  # fmt: skip
+    assert fc.instrument([_good_run("r1"), claims], [_call("r1")])["passed"] is False
 
 
 def test_instrument_without_call_logs_is_not_checked_and_does_not_pass():

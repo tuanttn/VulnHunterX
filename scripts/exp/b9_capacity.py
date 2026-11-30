@@ -382,17 +382,28 @@ def read_invocations(run_dir: Path) -> list[dict[str, Any]]:
 
 
 def rerun_pairs(invocations: Sequence[Mapping[str, Any]]) -> list[str]:
-    """Pairs (route, condition) started again without --resume after a first invocation."""
+    """Pair repeats (approach, route, condition, repeat) started again without --resume.
+
+    An invocation covers repeats ``first_repeat`` to ``first_repeat + repeats - 1``, so
+    invocations that run one repeat each (variants interleaved in time) are not re-runs
+    of one another."""
     seen: set[str] = set()
     again: list[str] = []
     for inv in invocations:
         options = inv.get("approach_options") or {}
         route = options.get("route", "") if isinstance(options, Mapping) else ""
+        first = int(inv.get("first_repeat") or 1)
+        count = int(inv.get("repeats") or 1)
         for approach in inv.get("approaches") or []:
-            key = f"{approach}/{route or '-'}/{inv.get('condition')}"
-            if key in seen and not inv.get("resume"):
-                again.append(key)
-            seen.add(key)
+            for repeat in range(first, first + count):
+                key = f"{approach}/{route or '-'}/{inv.get('condition')}/r{repeat}"
+                # A plain ``--resume`` continues the pair and keeps its wall time. With
+                # ``--only-entries`` the harness drops the listed rows and runs them again
+                # (and does not carry the wall time), so that is a re-run too.
+                continues = bool(inv.get("resume")) and not inv.get("only_entries")
+                if key in seen and not continues:
+                    again.append(key)
+                seen.add(key)
     return sorted(set(again))
 
 
