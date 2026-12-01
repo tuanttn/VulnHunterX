@@ -13,18 +13,23 @@ It fails (exit 1) when any of these holds:
   tree-sitter) differ from the ones frozen as ``vertex_runtime``: the freeze does not see
   environment overrides such as ``VERTEXAI_NUM_RETRIES``;
 - ``VERTEXAI_CREDENTIALS`` is set (it would replace the approved credentials);
-- with ``--plan`` (a runner plan file with the ``argv`` of every cell), any cell whose harness
-  arguments differ from the frozen values: model, provider, temperature, seed, iteration
-  budget, parallel sessions, NMD handling, forced decision, a dry run in a real batch, a
-  manifest that is not a frozen one, a repository or output directory that is not the
-  repository's own and a run directory outside it that is fresh (empty apart from the plan and gate records) and that holds none of the inputs, the approved
-  alert list (which must be a frozen sample list, and whose alerts must all be in the cell's manifest) as the exact
-  ``--only-entries`` set read as the harness reads it (one literal id per line), the manifest of the cell's condition, any
-  option key the batch builders do not write (``call_log``, ``snippet_window``...), any argument
-  the batch builders do not write (no abbreviation, no
-  ``--flag=value``, no ``--limit``, ``--no-retry-failed`` or ``--resume``), and a method whose
-  approach, route, condition or context scope do not belong together. The record lists the
-  repeats of every cell, to be read against the run matrix of plan v3.3 section 5.3.
+- with ``--plan`` (a runner plan file with the ``argv`` of every cell) and ``--ids`` (the approved
+  alert list), any cell that departs from the frozen configuration:
+  * the harness arguments: model, provider, temperature, seed, iteration budget, parallel
+    sessions, NMD handling, forced decision, no dry run, only the flags the batch builders write
+    (no abbreviation, ``--flag=value``, ``--limit``, ``--no-retry-failed`` or ``--resume``) and
+    only the option keys they write (no ``call_log``, ``snippet_window``...);
+  * the inputs: the manifest must be the frozen manifest of the track and of the cell's condition
+    (``--track``, default owasp: ``ext/owasp_manifest`` or ``ext/owasp_manifest_mc``), ``--ids``
+    the frozen population of the track (``ext/sample_list``), non-empty, every alert of it in the
+    manifest and exactly the ``--only-entries`` set read as the harness reads it (one literal id
+    per line), repository and output directories the repository's own;
+  * the output: ``--run-dir`` outside the repository, fresh (empty apart from regular files named
+    like the gate's own records and the plan file, which may not carry a harness artifact name),
+    and holding none of the inputs, because the harness writes there;
+  * the method, approach, route, condition and context scope must belong together.
+  The record lists the repeats of every cell, to be read against the run matrix of plan v3.3
+  section 5.3.
 
 The environment checked is the one the runner sees: ``.env`` is loaded with the runner's own
 call (``load_dotenv``, no override, interpolation included) over a copy of the process
@@ -41,6 +46,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import sys
 from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
@@ -66,6 +72,7 @@ def gate(
     dotenv: Path | None = None,
     plan: Path | None = None,
     ids_file: Path | None = None,
+    track: str = "owasp",
 ) -> dict[str, Any]:
     effective = effective_env(
         os.environ if env is None else env, REPO_ROOT / ".env" if dotenv is None else dotenv
@@ -108,18 +115,13 @@ def gate(
                     json.loads(freeze_tool.SPEC_PATH.read_text(encoding="utf-8"))["text_suffixes"]
                 )
                 digest = freeze_tool._digest(ids_file.read_bytes(), ids_file.suffix, suffixes)
-                frozen_lists = {
-                    d
-                    for name, d in entries.items()
-                    if name.startswith("ext/") and ("sample_list" in name or name.endswith("_ids"))
-                }
-                if digest not in frozen_lists:
+                if digest != entries.get(TRACKS[track]["ids"]):
                     problems.append(
-                        "--ids is not a frozen sample list (its hash is not in the freeze)"
+                        f"--ids is not the frozen population of the track ({TRACKS[track]['ids']})"
                     )
                 if not approved:
                     problems.append("--ids lists no alert")
-            problems += check_plan(plan, meta["explicit_values"], entries, approved)
+            problems += check_plan(plan, meta["explicit_values"], entries, approved, track)
             summary = plan_summary(plan)
             cells = len(json.loads(plan.read_text(encoding="utf-8"))["invocations"])
         except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -195,17 +197,17 @@ def _key_values(items: Sequence[str], what: str) -> tuple[dict[str, str], list[s
     return out, problems
 
 
-def _manifest_hashes(entries: Mapping[str, str], *, misleading: bool | None = None) -> set[str]:
-    """Hashes of the frozen manifests: the misleading-comment copies (``*manifest_mc``), the
-    others, or all of them when ``misleading`` is None."""
-    out: set[str] = set()
-    for name, digest in entries.items():
-        if not (name.startswith("ext/") and "manifest" in name):
-            continue
-        is_mc = name.endswith("manifest_mc")
-        if misleading is None or misleading == is_mc:
-            out.add(digest)
-    return out
+# The frozen entries each track is pinned to: its two manifests (full and misleading-comment)
+# and its approved population. Another track is added with its own addendum freeze.
+TRACKS: dict[str, dict[str, str]] = {
+    "owasp": {
+        "manifest": "ext/owasp_manifest",
+        "manifest_mc": "ext/owasp_manifest_mc",
+        "ids": "ext/sample_list",
+    },
+}
+# The only files a fresh run directory may hold before a batch: the gate's own records.
+GATE_RECORD = re.compile(r"^freeze_gate(_\d+)?\.json$")
 
 
 def _harness_ids(path: Path) -> set[str]:
@@ -242,6 +244,7 @@ def check_argv(
     ids: Collection[str] | None = None,
     condition: str | None = None,
     plan_name: str | None = None,
+    track: str = "owasp",
 ) -> list[str]:
     """Differences between the harness arguments of one cell and the frozen values.
 
@@ -324,11 +327,14 @@ def check_argv(
                 problems.append(
                     f"{len(missing)} approved alerts are not in the manifest of the cell"
                 )
-        if digest is None or digest not in _manifest_hashes(entries, misleading=misleading):
+        wanted_names = (
+            [TRACKS[track]["manifest"], TRACKS[track]["manifest_mc"]]
+            if misleading is None
+            else [TRACKS[track]["manifest_mc" if misleading else "manifest"]]
+        )
+        if digest is None or digest not in {entries.get(n) for n in wanted_names}:
             problems.append(
-                "the manifest of the cell is not the frozen manifest of its condition"
-                if condition is not None
-                else "the manifest of the cell is not one of the frozen manifests"
+                f"the manifest of the cell is not the frozen {' or '.join(wanted_names)}"
             )
     only = one("--only-entries")
     if ids is not None:
@@ -354,13 +360,24 @@ def check_argv(
         if target == REPO_ROOT.resolve() or REPO_ROOT.resolve() in target.parents:
             problems.append("--run-dir is inside the repository, which holds the frozen files")
         elif target.exists():
-            allowed = {plan_name} if plan_name else set()
+
+            def permitted(entry: Path) -> bool:
+                # a regular file only (a link could point at an old result): the gate's own
+                # record by its exact generated name, or the plan file, which must not carry
+                # the name of a harness artifact
+                if entry.is_symlink() or not entry.is_file():
+                    return False
+                if GATE_RECORD.match(entry.name):
+                    return True
+                return (
+                    plan_name is not None
+                    and entry.name == plan_name
+                    and not plan_name.endswith(("_results.json", ".jsonl"))
+                    and entry.name not in ("summary.json", "run_config.json")
+                )
+
             leftovers = (
-                [
-                    p.name
-                    for p in target.iterdir()
-                    if not p.name.startswith("freeze_gate") and p.name not in allowed
-                ]
+                [p.name for p in target.iterdir() if not permitted(p)]
                 if target.is_dir()
                 else ["(not a directory)"]
             )
@@ -381,11 +398,18 @@ def check_cell(
     entries: Mapping[str, str] | None,
     ids: Collection[str] | None = None,
     plan_name: str | None = None,
+    track: str = "owasp",
 ) -> list[str]:
     """Arguments of one plan cell, and the cell's method, route and condition against each other."""
     argv = list(cell["argv"])
     problems = check_argv(
-        argv, frozen, entries, ids=ids, condition=cell.get("condition"), plan_name=plan_name
+        argv,
+        frozen,
+        entries,
+        ids=ids,
+        condition=cell.get("condition"),
+        plan_name=plan_name,
+        track=track,
     )
     flags, _ = _parse_argv(argv)
     spec = {m: (approach, route) for m, approach, route, _, _ in METHODS}.get(
@@ -420,6 +444,7 @@ def check_plan(
     frozen: Mapping[str, str],
     entries: Mapping[str, str] | None = None,
     ids: Collection[str] | None = None,
+    track: str = "owasp",
 ) -> list[str]:
     cells = json.loads(plan.read_text(encoding="utf-8"))["invocations"]
     if not cells:
@@ -427,7 +452,9 @@ def check_plan(
     problems: list[str] = []
     for number, cell in enumerate(cells, 1):
         label = f"cell {number} ({cell.get('method')}/{cell.get('condition')})"
-        problems += [f"{label}: {p}" for p in check_cell(cell, frozen, entries, ids, plan.name)]
+        problems += [
+            f"{label}: {p}" for p in check_cell(cell, frozen, entries, ids, plan.name, track)
+        ]
     return problems
 
 
@@ -474,13 +501,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--freeze", type=Path, required=True)
     ap.add_argument("--exp-data", type=Path)
+    ap.add_argument(
+        "--track",
+        choices=sorted(TRACKS),
+        default="owasp",
+        help="the frozen manifests and population the batch is pinned to",
+    )
     ap.add_argument("--plan", type=Path, help="runner plan file whose cell arguments are checked")
     ap.add_argument(
         "--ids", type=Path, help="approved alert list (the frozen sample list for OWASP)"
     )
     ap.add_argument("--record", type=Path, help="run directory that receives freeze_gate.json")
     args = ap.parse_args(argv)
-    result = gate(args.freeze, exp_data=args.exp_data, plan=args.plan, ids_file=args.ids)
+    result = gate(
+        args.freeze, exp_data=args.exp_data, plan=args.plan, ids_file=args.ids, track=args.track
+    )
     if args.record is not None:
         args.record.mkdir(parents=True, exist_ok=True)
         target = args.record / RECORD_FILE

@@ -224,7 +224,8 @@ def test_a_manifest_or_directory_that_is_not_the_frozen_one_is_named(cells, tmp_
     other.write_text('{"alert_id": "b"}\n', encoding="utf-8")
     cell["argv"][i] = f"manifest={other}"
     assert any(
-        "not the frozen manifest" in p for p in gt.check_cell(cell, FROZEN, entries, make.ids)
+        "is not the frozen ext/owasp_manifest" in p
+        for p in gt.check_cell(cell, FROZEN, entries, make.ids)
     )
     cell = make()
     cell["argv"] = [
@@ -241,7 +242,7 @@ def test_the_manifest_must_be_the_one_of_the_cells_condition(cells, tmp_path):
         f"manifest={tmp_path / 'manifest.jsonl'}"
     )
     assert any(
-        "frozen manifest of its condition" in p
+        "is not the frozen ext/owasp_manifest" in p
         for p in gt.check_cell(cell, FROZEN, entries, make.ids)
     )
     cell = make("enforced", "full")
@@ -249,7 +250,7 @@ def test_the_manifest_must_be_the_one_of_the_cells_condition(cells, tmp_path):
         f"manifest={tmp_path / 'manifest_mc.jsonl'}"
     )
     assert any(
-        "frozen manifest of its condition" in p
+        "is not the frozen ext/owasp_manifest" in p
         for p in gt.check_cell(cell, FROZEN, entries, make.ids)
     )
 
@@ -411,7 +412,7 @@ def test_the_approved_list_must_be_a_frozen_sample_list_and_not_empty(world, tmp
     subset = tmp_path / "subset.txt"
     subset.write_text("a\n", encoding="utf-8")
     result = gt.gate(freeze, exp_data=None, env={}, plan=plan, ids_file=subset)
-    assert any("not a frozen sample list" in p for p in result["problems"])
+    assert any("not the frozen population of the track" in p for p in result["problems"])
     empty = tmp_path / "empty.txt"
     empty.write_text("", encoding="utf-8")
     result = gt.gate(freeze, exp_data=None, env={}, plan=plan, ids_file=empty)
@@ -436,3 +437,87 @@ def test_an_input_inside_the_run_directory_is_refused_and_the_plan_file_is_allow
     cell["argv"][cell["argv"].index("--only-entries") + 1] = str(inside)
     problems = gt.check_cell(cell, FROZEN, entries, make.ids, "plan.json")
     assert any("lies inside --run-dir" in p for p in problems)
+
+
+def test_a_frozen_manifest_of_another_dataset_is_not_accepted(cells, tmp_path):
+    make, entries = cells
+    other = tmp_path / "dev_manifest.jsonl"
+    other.write_text('{"alert_id": "a", "x": 1}\n{"alert_id": "b", "x": 1}\n', encoding="utf-8")
+    suffixes = tuple(
+        json.loads(gt.freeze_tool.SPEC_PATH.read_text(encoding="utf-8"))["text_suffixes"]
+    )
+    entries = {
+        **entries,
+        "ext/dev_manifest": gt.freeze_tool._digest(other.read_bytes(), ".jsonl", suffixes),
+    }
+    cell = make()
+    i = cell["argv"].index(f"manifest={tmp_path / 'manifest.jsonl'}")
+    cell["argv"][i] = f"manifest={other}"  # frozen, same ids, wrong dataset
+    assert any(
+        "is not the frozen ext/owasp_manifest" in p
+        for p in gt.check_cell(cell, FROZEN, entries, make.ids)
+    )
+
+
+def test_another_frozen_list_is_not_the_population_of_the_batch(world, tmp_path, cells):
+    make, entries = cells
+    freeze = world["freeze"]
+    pilot = tmp_path / "pilot_ids.txt"
+    pilot.write_text("a\n", encoding="utf-8")
+    d = gt.freeze_tool._digest
+    entries = {
+        **entries,
+        "ext/sample_list": d(make.ids_file.read_bytes(), ".txt", (".txt",)),
+        "ext/pilot_ids": d(pilot.read_bytes(), ".txt", (".txt",)),
+    }
+    freeze.write_text(gt.freeze_tool.render(entries), encoding="utf-8")
+    (world["dir"] / "freeze.values.json").write_text(
+        json.dumps({"explicit_values": {"vertex_runtime": json.dumps(RUNTIME), **FROZEN}}),
+        encoding="utf-8",
+    )
+    cell = make()
+    cell["argv"][cell["argv"].index("--only-entries") + 1] = str(pilot)
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({"invocations": [cell]}), encoding="utf-8")
+    result = gt.gate(freeze, exp_data=None, env={}, plan=plan, ids_file=pilot)
+    assert any("not the frozen population of the track" in p for p in result["problems"])
+
+
+def test_only_exact_gate_records_and_a_safe_plan_file_may_sit_in_the_run_directory(cells, tmp_path):
+    make, entries = cells
+    run = tmp_path.parent / (tmp_path.name + "_runs") / "records"
+    run.mkdir()
+    (run / "freeze_gate.json").write_text("{}", encoding="utf-8")
+    (run / "freeze_gate_2.json").write_text("{}", encoding="utf-8")
+    cell = make(run_dir=run)
+    assert gt.check_cell(cell, FROZEN, entries, make.ids, "plan.json") == []
+    (run / "freeze_gate_old_results.json").write_text(
+        "{}", encoding="utf-8"
+    )  # looks like a record, is not one
+    assert any(
+        "--run-dir is not empty" in p
+        for p in gt.check_cell(cell, FROZEN, entries, make.ids, "plan.json")
+    )
+    (run / "freeze_gate_old_results.json").unlink()
+    name = "alert-manifest_single-shot-cwe_full_r1_results.json"  # a plan named like a checkpoint
+    (run / name).write_text("{}", encoding="utf-8")
+    assert any(
+        "--run-dir is not empty" in p for p in gt.check_cell(cell, FROZEN, entries, make.ids, name)
+    )
+
+
+def test_a_link_in_the_run_directory_is_not_a_gate_record(cells, tmp_path):
+    make, entries = cells
+    old = tmp_path / "old_checkpoint.json"
+    old.write_text("{}", encoding="utf-8")
+    run = tmp_path.parent / (tmp_path.name + "_runs") / "linked"
+    run.mkdir()
+    try:
+        os.symlink(
+            old, run / "freeze_gate.json"
+        )  # named like a record, but a link to an old result
+    except (OSError, NotImplementedError):
+        pytest.skip("this system does not allow creating a symbolic link")
+    cell = make(run_dir=run)
+    problems = gt.check_cell(cell, FROZEN, entries, make.ids, "plan.json")
+    assert any("--run-dir is not empty" in p for p in problems)
