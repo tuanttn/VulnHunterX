@@ -52,6 +52,7 @@
     "batch": [
       "scripts/exp/b10_pilot_run.py",
       "scripts/exp/b11_test_gate.py",
+      "scripts/exp/b12_test_run.py",
       "scripts/exp/b9_smoke_run.py"
     ],
     "code": [
