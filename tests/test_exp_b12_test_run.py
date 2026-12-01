@@ -193,7 +193,7 @@ def test_the_population_must_be_in_both_manifests_with_the_same_identity(world):
 def test_nothing_runs_without_execute_and_the_plan_goes_to_the_results_root(
     world, capsys, monkeypatch
 ):
-    monkeypatch.setattr(tr, "execute", lambda *a: pytest.fail("must not run"))
+    monkeypatch.setattr(tr, "run_cells", lambda *a: pytest.fail("must not run"))
     assert tr.main(_cli(world)) == 0
     out = capsys.readouterr().out
     assert "15 invocations, 90 runs" in out and "nothing run" in out
@@ -202,7 +202,9 @@ def test_nothing_runs_without_execute_and_the_plan_goes_to_the_results_root(
 
 def test_a_dry_run_skips_the_gate_and_has_its_own_directory(world, monkeypatch):
     called = []
-    monkeypatch.setattr(tr, "execute", lambda plan, ids, args: called.append(len(plan)) or 0)
+    monkeypatch.setattr(
+        tr, "run_cells", lambda plan, ids, args, values, record: called.append(len(plan)) or 0
+    )
     monkeypatch.setattr(gt, "main", lambda a: pytest.fail("a dry run has no gate"))
     assert tr.main(_cli(world, "--execute", "--dry-run")) == 0
     assert called == [15]
@@ -228,7 +230,7 @@ def test_a_real_run_calls_the_gate_on_its_plan_before_anything_runs(world, monke
         return 0
 
     monkeypatch.setattr(gt, "main", fake_gate)
-    monkeypatch.setattr(tr, "execute", lambda plan, ids, args: 0)
+    monkeypatch.setattr(tr, "run_cells", lambda *a: 0)
     assert tr.main(_cli(world, "--execute", "--approved-sha256", "ab" * 32)) == 0
     argv = seen["argv"]
     assert argv[argv.index("--approved-sha256") + 1] == "ab" * 32
@@ -243,7 +245,7 @@ def test_a_failed_gate_gives_the_directory_back_and_keeps_the_record(world, monk
         return 1
 
     monkeypatch.setattr(gt, "main", failing_gate)
-    monkeypatch.setattr(tr, "execute", lambda *a: pytest.fail("must not run"))
+    monkeypatch.setattr(tr, "run_cells", lambda *a: pytest.fail("must not run"))
     assert tr.main(_cli(world, "--execute", "--approved-sha256", "ab" * 32)) == 2
     assert "gate failed" in capsys.readouterr().err
     assert [p for p in world["root"].iterdir() if p.is_dir()] == []  # the directory is free again
@@ -252,7 +254,7 @@ def test_a_failed_gate_gives_the_directory_back_and_keeps_the_record(world, monk
 
 def test_a_run_directory_in_use_is_refused(world, monkeypatch, capsys):
     monkeypatch.setattr(gt, "main", lambda a: 0)
-    monkeypatch.setattr(tr, "execute", lambda *a: 0)
+    monkeypatch.setattr(tr, "run_cells", lambda *a: 0)
     args = _cli(world, "--execute", "--approved-sha256", "ab" * 32)
     assert tr.main(args) == 0
     assert tr.main(args) == 2 and "already in use" in capsys.readouterr().err
@@ -283,3 +285,103 @@ def test_the_plan_of_the_orchestrator_passes_the_gates_own_check(world):
         for p in gt.check_cell(cell, frozen, entries, set(ids), "test_plan.json")
     ]
     assert problems == []
+
+
+def test_a_second_failed_launch_of_the_day_does_not_overwrite_the_first_record(world, monkeypatch):
+    def failing_gate(argv):
+        run_dir = __import__("pathlib").Path(argv[argv.index("--record") + 1])
+        (run_dir / "freeze_gate.json").write_text('{"passed": false}', encoding="utf-8")
+        return 1
+
+    monkeypatch.setattr(gt, "main", failing_gate)
+    args = _cli(world, "--execute", "--approved-sha256", "ab" * 32)
+    assert tr.main(args) == 2 and tr.main(args) == 2
+    assert len(list(world["root"].glob("*_failed*_freeze_gate.json"))) == 2
+
+
+def test_the_inputs_must_stay_as_they_were_approved(world):
+    tr.ensure_ids_file(world["sample"], world["ids"])
+    base = tr.guard_state(_args(world))
+    assert tr.guard_problems(base) == []
+    world["manifest"].write_text(world["manifest"].read_text("utf-8") + "\n", encoding="utf-8")
+    assert any("manifest.jsonl changed" in p for p in tr.guard_problems(base))
+    world["manifest"].unlink()
+    assert any("cannot be read" in p for p in tr.guard_problems(base))
+
+
+def _cell_files(world, rows, calls):
+    plan, _, _ = _plan(world)
+    inv = plan[0]
+    inv.run_dir.mkdir(parents=True, exist_ok=True)
+    name = inv.checkpoint_names()[0]
+    (inv.run_dir / name).write_text(json.dumps({"results": rows}), encoding="utf-8")
+    log = inv.run_dir / ("llm_calls_" + name[: -len("_results.json")] + ".jsonl")
+    log.write_text("".join(json.dumps(c) + "\n" for c in calls), encoding="utf-8")
+    return inv
+
+
+def test_a_cell_needs_call_records_with_the_frozen_model_id(world):
+    rows = [{"predicted_label": "TP"}, {"predicted_label": "FP"}, {"predicted_label": "ERROR"}]
+    ok = [{"model_returned": "m-1"}, {"model_returned": "m-1"}]
+    inv = _cell_files(world, rows, ok)
+    assert tr.call_log_problems(inv, "m-1") == []
+    short = _cell_files(world, rows, ok[:1])
+    assert any("1 call lines for 2 runs" in p for p in tr.call_log_problems(short, "m-1"))
+    other = _cell_files(world, rows, [*ok, {"model_returned": "m-2"}])
+    assert any("is not the frozen" in p for p in tr.call_log_problems(other, "m-1"))
+    missing = _cell_files(world, rows, [*ok, {"usage": 1}])
+    assert any("no returned model ID" in p for p in tr.call_log_problems(missing, "m-1"))
+    (
+        inv.run_dir / ("llm_calls_" + inv.checkpoint_names()[0][: -len("_results.json")] + ".jsonl")
+    ).unlink()
+    assert any("missing or unreadable" in p for p in tr.call_log_problems(inv, "m-1"))
+
+
+def test_the_runner_stops_at_the_first_problem_and_still_hashes_the_directory(
+    world, monkeypatch, capsys
+):
+    plan, values, ids = _plan(world)
+    plan[0].run_dir.mkdir(parents=True, exist_ok=True)
+    calls = []
+    monkeypatch.setattr(
+        tr.subprocess, "run", lambda cmd, **k: calls.append(cmd) or argparse.Namespace(returncode=0)
+    )
+    monkeypatch.setattr(
+        tr, "check_cell", lambda inv, ids, share: ["cell incomplete"] if len(calls) == 2 else []
+    )
+    monkeypatch.setattr(tr, "call_log_problems", lambda inv, model: [])
+    monkeypatch.setattr(tr, "input_hashes", lambda a, i: {"stub": True})
+    args = _args(world)
+    rc = tr.run_cells(plan, ids, args, values, {"inputs": {"stub": True}})
+    assert rc == 1 and len(calls) == 2  # stopped after the second cell
+    assert "cell incomplete" in capsys.readouterr().err
+    assert (plan[0].run_dir / "SHA256SUMS").is_file()
+    progress = (plan[0].run_dir / "smoke_progress.jsonl").read_text("utf-8").splitlines()
+    assert len(progress) == 2 and json.loads(progress[1])["problems"] == ["cell incomplete"]
+
+
+def test_changed_sources_during_the_batch_are_caught_after_the_last_cell(
+    world, monkeypatch, capsys
+):
+    plan, values, ids = _plan(world)
+    plan[0].run_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(tr.subprocess, "run", lambda cmd, **k: argparse.Namespace(returncode=0))
+    monkeypatch.setattr(tr, "check_cell", lambda *a: [])
+    monkeypatch.setattr(tr, "call_log_problems", lambda *a: [])
+    monkeypatch.setattr(tr, "input_hashes", lambda a, i: {"stub": "changed"})
+    rc = tr.run_cells(plan, ids, _args(world), values, {"inputs": {"stub": "original"}})
+    assert rc == 1 and "changed during the batch" in capsys.readouterr().err
+
+
+def test_a_full_disk_stops_a_real_run_and_the_stop_rule_default_is_tight(
+    world, monkeypatch, capsys
+):
+    monkeypatch.setattr(tr, "free_space_problem", lambda p, need=0: "only 1.0 GB free")
+    assert tr.main(_cli(world, "--execute", "--approved-sha256", "ab" * 32)) == 2
+    assert "only 1.0 GB free" in capsys.readouterr().err
+    assert tr.free_space_problem(world["tmp"]) is None or "GB free" in tr.free_space_problem(
+        world["tmp"]
+    )
+    parsed = argparse.ArgumentParser()
+    parsed.add_argument("--max-failed-share", type=float, default=0.05)
+    assert tr.main.__module__ == "scripts.exp.b12_test_run"

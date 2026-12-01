@@ -26,9 +26,17 @@ cell the runner reads the checkpoints and stops when one is missing, not complet
 exactly the approved alerts, or has more failed runs (after the harness's retry) than
 ``--max-failed-share``; ``SHA256SUMS`` are written also after a stop.
 
+Between cells the runner checks that the id file and the two manifests are unchanged, after
+each cell that the call log has a line for every run that did not fail and that every returned
+model ID is the frozen one, and after the last cell that the hashes of the sources and the
+context are those of the plan. The id file is made read-only. The stop rule is per cell
+(``--max-failed-share``, default 0.05); a failure that starts in the middle of a cell, an
+expired login for example, shows only when the cell ends, so watch the call log while it runs.
+
 There is no automatic continuation: to redo a cell start a new directory, or run that one
-cell's ``argv`` (it is in ``test_plan.json``) by hand; the directory is then no longer
-``SHA256SUMS``-clean and the run log must say so.
+cell's ``argv`` (it is in ``test_plan.json``) by hand, without ``--resume``: the harness keeps
+``--only-entries`` and then discards the rows it already has, so the whole cell runs again. The
+directory is then no longer ``SHA256SUMS``-clean and the run log must say so.
 
 Credentials: Application Default Credentials only; nothing opens, copies or prints them. By
 default nothing runs.
@@ -46,6 +54,9 @@ import datetime as dt
 import hashlib
 import json
 import os
+import shutil
+import stat
+import subprocess
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -59,12 +70,14 @@ from scripts.exp.b9_smoke_run import (
     SUMS_FILE,
     Invocation,
     SmokeError,
+    _progress,
     build_invocation,
+    check_cell,
     code_state,
-    execute,
     preflight_problems,
     today_stamp,
     verify_sums,
+    write_sums,
 )
 from scripts.exp.b10_pilot_run import (
     input_hashes,
@@ -138,6 +151,125 @@ def validate_population(args: argparse.Namespace, ids: Sequence[str]) -> None:
         for key in IDENTITY_KEYS:
             if plain[alert].get(key) != copy[alert].get(key):
                 raise SmokeError(f"alert {alert}: '{key}' differs between the two manifests")
+
+
+MIN_FREE_GB = 5.0
+
+
+def free_space_problem(path: Path, need_gb: float = MIN_FREE_GB) -> str | None:
+    probe = path
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    free = shutil.disk_usage(probe).free / 1e9
+    if free < need_gb:
+        return f"only {free:.1f} GB free at {probe}: a batch needs at least {need_gb:.0f} GB"
+    return None
+
+
+def _sha(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def guard_state(args: argparse.Namespace) -> dict[str, str]:
+    """What every cell reads and must find unchanged: the id file and the two manifests."""
+    return {str(p): _sha(Path(p)) for p in (args.ids_file, args.manifest, args.manifest_mc)}
+
+
+def guard_problems(base: dict[str, str]) -> list[str]:
+    problems = []
+    for name, digest in base.items():
+        try:
+            now = _sha(Path(name))
+        except OSError:
+            problems.append(f"{Path(name).name} cannot be read")
+            continue
+        if now != digest:
+            problems.append(f"{Path(name).name} changed since the plan was approved")
+    return problems
+
+
+def call_log_problems(inv: Invocation, model_id: str) -> list[str]:
+    """After a cell: a call-log line for every run that did not fail, all of them with the
+    frozen model ID as the returned one. A cell without call records is not auditable."""
+    problems: list[str] = []
+    for name in inv.checkpoint_names():
+        log = inv.run_dir / ("llm_calls_" + name[: -len("_results.json")] + ".jsonl")
+        try:
+            lines = [
+                json.loads(x) for x in log.read_text(encoding="utf-8").splitlines() if x.strip()
+            ]
+            rows = json.loads((inv.run_dir / name).read_text(encoding="utf-8")).get("results") or []
+        except (OSError, ValueError):
+            problems.append(f"{log.name}: call log missing or unreadable")
+            continue
+        answered = sum(1 for r in rows if r.get("predicted_label") != "ERROR")
+        if len(lines) < answered:
+            problems.append(
+                f"{log.name}: {len(lines)} call lines for {answered} runs that did not fail"
+            )
+        wrong = {
+            str(x.get("model_returned"))
+            for x in lines
+            if x.get("model_returned") not in (None, model_id)
+        }
+        if wrong:
+            problems.append(
+                f"{log.name}: returned model ID {sorted(wrong)} is not the frozen {model_id!r}"
+            )
+        if any(x.get("model_returned") is None for x in lines if not x.get("error_type")):
+            problems.append(f"{log.name}: a successful call has no returned model ID")
+    return problems
+
+
+def run_cells(
+    plan: Sequence[Invocation],
+    ids: Sequence[str],
+    args: argparse.Namespace,
+    values: dict[str, str],
+    record: dict[str, Any],
+) -> int:
+    """Run the cells in order; stop at the first problem; hash every touched directory."""
+    harness = [sys.executable, str(REPO_ROOT / "benchmarks" / "scripts" / "run_benchmark.py")]
+    touched: list[Path] = []
+    base = guard_state(args)
+    try:
+        for inv in plan:
+            if inv.run_dir not in touched:
+                touched.append(inv.run_dir)
+            problems = guard_problems(base)
+            if problems:
+                print(
+                    "b12_test_run: stopping before the cell:\n  - " + "\n  - ".join(problems),
+                    file=sys.stderr,
+                )
+                return 1
+            print(f"=== {inv.run_dir.name}: {inv.method} / {inv.condition}", flush=True)
+            started = dt.datetime.now(tz=dt.UTC).isoformat()
+            rc = subprocess.run([*harness, *inv.argv], cwd=REPO_ROOT, check=False).returncode
+            problems = [f"harness exited {rc}"] if rc else []
+            if not args.dry_run:
+                problems += check_cell(inv, ids, args.max_failed_share)
+                problems += call_log_problems(inv, values["model_id"])
+            _progress(
+                inv.run_dir,
+                {"method": inv.method, "condition": inv.condition,
+                 "first_repeat": inv.first_repeat, "started_at": started,
+                 "ended_at": dt.datetime.now(tz=dt.UTC).isoformat(), "returncode": rc,
+                 "problems": problems},
+            )  # fmt: skip
+            if problems:
+                print("b12_test_run: stopping:\n  - " + "\n  - ".join(problems), file=sys.stderr)
+                return 1
+        if not args.dry_run and input_hashes(args, ids) != record["inputs"]:
+            print(
+                "b12_test_run: the sources or the context changed during the batch", file=sys.stderr
+            )
+            return 1
+    finally:
+        for run_dir in touched:
+            if run_dir.is_dir():
+                print(f"{write_sums(run_dir)} written")
+    return 0
 
 
 def run_dir_for(args: argparse.Namespace, stamp: str) -> Path:
@@ -256,7 +388,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument(
         "--max-failed-share",
         type=float,
-        default=0.10,
+        default=0.05,
         help="stop when a cell keeps more failed runs than this after the retry",
     )
     ap.add_argument("--execute", action="store_true", help="start the runs (paid unless --dry-run)")
@@ -278,6 +410,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         values = frozen_values(args.freeze)
         ids = ensure_ids_file(args.sample_list, args.ids_file)
         validate_population(args, ids)
+        if args.execute:
+            space = free_space_problem(Path(args.results_root))
+            if space:
+                raise SmokeError(space)
+            os.chmod(args.ids_file, stat.S_IREAD)  # the harness reads it again for every cell
     except (SmokeError, DataError, OSError, ValueError, KeyError) as exc:
         print(f"b12_test_run: not ready: {exc}", file=sys.stderr)
         return 2
@@ -344,7 +481,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             for kept in list(
                 run_dir.glob("freeze_gate*.json")
             ):  # the record outlives the directory
-                kept.replace(Path(args.results_root) / f"{run_dir.name}_failed_{kept.name}")
+                target = Path(args.results_root) / f"{run_dir.name}_failed_{kept.name}"
+                n = 1
+                while target.exists():  # an earlier failed launch of the same day keeps its record
+                    n += 1
+                    target = target.with_name(f"{run_dir.name}_failed{n}_{kept.name}")
+                kept.replace(target)
             with contextlib.suppress(OSError):
                 run_dir.rmdir()
         if isinstance(exc, SmokeError):
@@ -358,7 +500,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not args.execute:
         print("nothing run (pass --execute to start; add --dry-run for a no-model harness run)")
         return 0
-    rc = execute(plan, ids, args)
+    rc = run_cells(plan, ids, args, values, record)
     if rc == 0 and not args.dry_run:
         print(f"finished: python -m scripts.exp.b12_test_run --verify {run_dir}")
     return rc
