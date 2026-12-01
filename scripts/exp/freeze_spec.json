@@ -40,6 +40,11 @@
     "environment": [
       "pyproject.toml",
       "config/*.yaml"
+    ],
+    "batch": [
+      "scripts/exp/b9_smoke_run.py",
+      "scripts/exp/b10_pilot_run.py",
+      "scripts/exp/b11_test_gate.py"
     ]
   },
   "externals": {

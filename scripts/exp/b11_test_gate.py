@@ -14,6 +14,10 @@ It fails (exit 1) when any of these holds:
   environment overrides such as ``VERTEXAI_NUM_RETRIES``;
 - ``VERTEXAI_CREDENTIALS`` is set (it would replace the approved credentials).
 
+The environment checked is the one the runner sees: the process environment, plus the keys
+of the repository ``.env`` that the process lacks (``run_benchmark.py`` loads it without
+overriding).
+
 Nothing here reads a credential or a result. The record has the freeze hash, the commit and
 the problems found.
 """
@@ -29,10 +33,14 @@ import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
+from unittest import mock
+
+from dotenv import dotenv_values
 
 from scripts.exp import freeze as freeze_tool
 from scripts.exp.b9_smoke_run import SmokeError, code_state
 from scripts.exp.b10_pilot_run import EMPTY_DIFF_SHA256, runtime_settings
+from scripts.exp.freeze import REPO_ROOT
 
 RECORD_FILE = "freeze_gate.json"
 
@@ -42,8 +50,11 @@ def gate(
     *,
     exp_data: Path | None,
     env: Mapping[str, str] | None = None,
+    dotenv: Path | None = None,
 ) -> dict[str, Any]:
-    env = os.environ if env is None else env
+    effective = effective_env(
+        os.environ if env is None else env, REPO_ROOT / ".env" if dotenv is None else dotenv
+    )
     problems: list[str] = []
     try:
         problems += [f"freeze: {d}" for d in freeze_tool.verify(freeze, exp_data=exp_data)]
@@ -59,14 +70,26 @@ def gate(
     else:
         if state["diff_sha256"] != EMPTY_DIFF_SHA256 or state["untracked"]:
             problems.append("the code paths have uncommitted changes or untracked files")
-    if runtime_settings() != frozen_runtime:
+    with mock.patch.dict(os.environ, effective):
+        current = runtime_settings()
+    if current != frozen_runtime:
         problems.append(
             "the runtime settings or library versions differ from the frozen vertex_runtime "
             "(retries, location, retry timing, python, litellm, google-auth, tree-sitter)"
         )
-    if env.get("VERTEXAI_CREDENTIALS"):
+    if effective.get("VERTEXAI_CREDENTIALS"):
         problems.append("VERTEXAI_CREDENTIALS is set; unset it")
     return _record(freeze, problems, state)
+
+
+def effective_env(env: Mapping[str, str], dotenv: Path) -> dict[str, str]:
+    """The process environment plus the keys of ``.env`` that it lacks (the runner's rule)."""
+    merged = dict(env)
+    if dotenv.is_file():
+        for key, value in dotenv_values(dotenv).items():
+            if value is not None:
+                merged.setdefault(key, value)
+    return merged
 
 
 def _record(freeze: Path, problems: list[str], state: Mapping[str, Any]) -> dict[str, Any]:

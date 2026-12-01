@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
 
@@ -90,3 +91,22 @@ def test_the_record_is_written_once_per_check_and_never_replaced(world, capsys):
     assert gt.main(args) == 0 and gt.main(args) == 0
     assert sorted(p.name for p in run.iterdir()) == ["freeze_gate.json", "freeze_gate_2.json"]
     assert "gate passed" in capsys.readouterr().out
+
+
+def test_the_gate_sees_the_dotenv_keys_the_runner_would_load(world, monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        gt,
+        "runtime_settings",
+        lambda: {**RUNTIME, "vertex_num_retries": os.environ.get("VERTEXAI_NUM_RETRIES", "4")},
+    )
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("VERTEXAI_NUM_RETRIES=9\n", encoding="utf-8")
+    result = gt.gate(world["freeze"], exp_data=None, env={}, dotenv=dotenv)
+    assert any("runtime settings" in p for p in result["problems"])
+    # the process wins over .env, as in run_benchmark.py (load_dotenv does not override)
+    ok = gt.gate(world["freeze"], exp_data=None, env={"VERTEXAI_NUM_RETRIES": "4"}, dotenv=dotenv)
+    assert ok["passed"] is True
+    dotenv.write_text("VERTEXAI_CREDENTIALS=secret-value\n", encoding="utf-8")
+    result = gt.gate(world["freeze"], exp_data=None, env={}, dotenv=dotenv)
+    assert any("VERTEXAI_CREDENTIALS" in p for p in result["problems"])
+    assert "secret-value" not in json.dumps(result)
