@@ -380,7 +380,14 @@ def test_the_gate_checks_every_cell_of_a_plan_and_records_it(world, tmp_path, ce
     plan.write_text(
         json.dumps({"invocations": [make("enforced"), make("prompt_only")]}), encoding="utf-8"
     )
-    result = gt.gate(freeze, exp_data=None, env={}, plan=plan, ids_file=make.ids_file)
+    result = gt.gate(
+        freeze,
+        exp_data=None,
+        env={},
+        plan=plan,
+        approved_sha256=_sha(freeze),
+        ids_file=make.ids_file,
+    )
     assert (
         result["passed"] is True and result["plan_cells"] == 2 and len(result["plan_sha256"]) == 64
     )
@@ -392,14 +399,23 @@ def test_the_gate_checks_every_cell_of_a_plan_and_records_it(world, tmp_path, ce
         json.dumps({"invocations": [make("enforced"), make("prompt_only", model="other")]}),
         encoding="utf-8",
     )
-    result = gt.gate(freeze, exp_data=None, env={}, plan=plan, ids_file=make.ids_file)
+    result = gt.gate(
+        freeze,
+        exp_data=None,
+        env={},
+        plan=plan,
+        approved_sha256=_sha(freeze),
+        ids_file=make.ids_file,
+    )
     assert result["passed"] is False and result["problems"][0].startswith(
         "cell 2 (prompt_only/full)"
     )
     plan.write_text("{}", encoding="utf-8")
     assert any(
         "cannot be checked" in p
-        for p in gt.gate(freeze, exp_data=None, env={}, plan=plan)["problems"]
+        for p in gt.gate(freeze, exp_data=None, env={}, plan=plan, approved_sha256=_sha(freeze))[
+            "problems"
+        ]
     )
 
 
@@ -437,14 +453,25 @@ def test_the_approved_list_must_be_a_frozen_sample_list_and_not_empty(world, tmp
     )
     plan = tmp_path / "plan.json"
     plan.write_text(json.dumps({"invocations": [make("enforced")]}), encoding="utf-8")
-    assert gt.gate(freeze, exp_data=None, env={}, plan=plan, ids_file=make.ids_file)["passed"]
+    assert gt.gate(
+        freeze,
+        exp_data=None,
+        env={},
+        plan=plan,
+        approved_sha256=_sha(freeze),
+        ids_file=make.ids_file,
+    )["passed"]
     subset = tmp_path / "subset.txt"
     subset.write_text("a\n", encoding="utf-8")
-    result = gt.gate(freeze, exp_data=None, env={}, plan=plan, ids_file=subset)
+    result = gt.gate(
+        freeze, exp_data=None, env={}, plan=plan, approved_sha256=_sha(freeze), ids_file=subset
+    )
     assert any("not the frozen population of the track" in p for p in result["problems"])
     empty = tmp_path / "empty.txt"
     empty.write_text("", encoding="utf-8")
-    result = gt.gate(freeze, exp_data=None, env={}, plan=plan, ids_file=empty)
+    result = gt.gate(
+        freeze, exp_data=None, env={}, plan=plan, approved_sha256=_sha(freeze), ids_file=empty
+    )
     assert any("lists no alert" in p for p in result["problems"])
 
 
@@ -508,7 +535,9 @@ def test_another_frozen_list_is_not_the_population_of_the_batch(world, tmp_path,
     cell["argv"][cell["argv"].index("--only-entries") + 1] = str(pilot)
     plan = tmp_path / "plan.json"
     plan.write_text(json.dumps({"invocations": [cell]}), encoding="utf-8")
-    result = gt.gate(freeze, exp_data=None, env={}, plan=plan, ids_file=pilot)
+    result = gt.gate(
+        freeze, exp_data=None, env={}, plan=plan, approved_sha256=_sha(freeze), ids_file=pilot
+    )
     assert any("not the frozen population of the track" in p for p in result["problems"])
 
 
@@ -550,3 +579,13 @@ def test_a_link_in_the_run_directory_is_not_a_gate_record(cells, tmp_path):
     cell = make(run_dir=run)
     problems = gt.check_cell(cell, FROZEN, entries, make.ids, "plan.json")
     assert any("--run-dir is not empty" in p for p in problems)
+
+
+def test_a_batch_without_the_approved_hash_is_refused_by_the_library_too(world, tmp_path, cells):
+    make, entries = cells
+    freeze = world["freeze"]
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({"invocations": [make("enforced")]}), encoding="utf-8")
+    result = gt.gate(freeze, exp_data=None, env={}, plan=plan, ids_file=make.ids_file)
+    assert result["passed"] is False
+    assert any("needs the approved freeze hash" in p for p in result["problems"])

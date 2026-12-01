@@ -88,6 +88,8 @@ def gate(
     )
     problems: list[str] = []
     actual = hashlib.sha256(freeze.read_bytes()).hexdigest() if freeze.is_file() else None
+    if plan is not None and approved_sha256 is None:
+        problems.append("a batch needs the approved freeze hash (approved_sha256)")
     if approved_sha256 is not None and actual != approved_sha256.strip().lower():
         problems.append(
             "the freeze is not the approved one (its SHA-256 differs from the approved value)"
