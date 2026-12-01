@@ -436,3 +436,29 @@ def test_a_full_disk_stops_a_real_run_and_the_stop_rule_default_is_tight(
     parsed = argparse.ArgumentParser()
     parsed.add_argument("--max-failed-share", type=float, default=0.05)
     assert tr.main.__module__ == "scripts.exp.b12_test_run"
+
+
+def test_an_input_changed_between_two_cells_stops_the_batch_before_the_next_one(
+    world, monkeypatch, capsys
+):
+    plan, values, ids = _plan(world)
+    plan[0].run_dir.mkdir(parents=True, exist_ok=True)
+    args = _args(world)
+    calls = []
+
+    def one_cell_then_a_change(cmd, **kwargs):
+        calls.append(cmd)
+        if len(calls) == 1:  # the manifest is edited while the first cell has just finished
+            world["manifest"].write_text(
+                world["manifest"].read_text("utf-8") + "\n", encoding="utf-8"
+            )
+        return argparse.Namespace(returncode=0)
+
+    monkeypatch.setattr(tr.subprocess, "run", one_cell_then_a_change)
+    monkeypatch.setattr(tr, "check_cell", lambda *a: [])
+    monkeypatch.setattr(tr, "call_log_problems", lambda *a: [])
+    tr.ensure_ids_file(world["sample"], world["ids"])
+    rc = tr.run_cells(plan, ids, args, values, {"inputs": {"stub": True}})
+    assert rc == 1 and len(calls) == 1  # the second cell never started
+    assert "manifest.jsonl changed since the plan was approved" in capsys.readouterr().err
+    assert (plan[0].run_dir / "SHA256SUMS").is_file()  # the directory is still sealed
