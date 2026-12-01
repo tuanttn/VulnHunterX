@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+from unittest import mock
 
 import pytest
+from dotenv import load_dotenv
 
 from scripts.exp import b11_test_gate as gt
-from scripts.exp.b9_smoke_run import SmokeError
+from scripts.exp.b9_smoke_run import SmokeError, build_invocation
 
 RUNTIME = {"vertex_location": "global", "vertex_num_retries": "4", "litellm": "1.109.1"}
 
@@ -110,3 +112,100 @@ def test_the_gate_sees_the_dotenv_keys_the_runner_would_load(world, monkeypatch,
     result = gt.gate(world["freeze"], exp_data=None, env={}, dotenv=dotenv)
     assert any("VERTEXAI_CREDENTIALS" in p for p in result["problems"])
     assert "secret-value" not in json.dumps(result)
+
+
+def test_dotenv_interpolation_is_resolved_as_the_runner_resolves_it(tmp_path):
+    dotenv = tmp_path / ".env"
+    dotenv.write_text("RETRY_ALIAS=4\nVERTEXAI_NUM_RETRIES=${RETRY_ALIAS}\n", encoding="utf-8")
+    seen = gt.effective_env({"RETRY_ALIAS": "9"}, dotenv)
+    # what load_dotenv(override=False) gives the runner: the process value 9 is used inside ${...}
+    with mock.patch.dict(os.environ, {"RETRY_ALIAS": "9"}, clear=True):
+        load_dotenv(dotenv, override=False)
+        assert seen["VERTEXAI_NUM_RETRIES"] == os.environ["VERTEXAI_NUM_RETRIES"]
+    assert seen["RETRY_ALIAS"] == "9"
+
+
+FROZEN = {
+    "model_id": "m-1",
+    "provider": "vertex",
+    "temperature": "none",
+    "parallel_sessions": "4",
+    "max_iterations": "5",
+    "nmd_handling": "exclude",
+}
+
+
+def _cell(approach="vulnhunterx-repo", route="auto", model="m-1", level=4, dry_run=False):
+    from pathlib import Path
+
+    inv = build_invocation(
+        "enforced", approach, route, 3, "full",
+        run_dir=Path("r"), level=level, manifest=Path("m"), manifest_mc=Path("mc"),
+        smoke_ids=Path("ids"), n_alerts=1, repos_dir=Path("repos"), output_dir=Path("out"),
+        model=model, dry_run=dry_run,
+    )  # fmt: skip
+    return list(inv.argv)
+
+
+def test_the_arguments_the_builders_give_match_the_frozen_values():
+    for approach, route in (
+        ("vulnhunterx-repo", "auto"),
+        ("vulnhunterx-repo", "prompt-only"),
+        ("vulnhunterx-repo", "legacy"),
+        ("single-shot-cwe", None),
+    ):
+        assert gt.check_argv(_cell(approach, route), FROZEN) == []
+
+
+@pytest.mark.parametrize(
+    ("mutate", "message"),
+    [
+        (lambda a: a.__setitem__(a.index("--model") + 1, "other"), "--model"),
+        (lambda a: a.__setitem__(a.index("-j") + 1, "8"), "-j"),
+        (lambda a: a.__setitem__(a.index("--llm-concurrency") + 1, "8"), "--llm-concurrency"),
+        (lambda a: a.__setitem__(a.index("temperature=none"), "temperature=0.2"), "temperature"),
+        (lambda a: a.__setitem__(a.index("max_iterations=5"), "max_iterations=8"), "max_iterations"),
+        (lambda a: a.remove("--no-force-decision"), "--no-force-decision"),
+        (lambda a: a.append("--dry-run"), "--dry-run"),
+        (lambda a: a.__setitem__(a.index("citation_quote_check=true"), "citation_quote_check=false"), "citation_quote_check"),
+    ],
+)  # fmt: skip
+def test_a_cell_that_departs_from_the_frozen_values_is_named(mutate, message):
+    argv = _cell()
+    mutate(argv)
+    assert any(message in p for p in gt.check_argv(argv, FROZEN))
+
+
+def test_a_missing_model_is_not_filled_from_the_environment():
+    argv = _cell()
+    i = argv.index("--model")
+    del argv[i : i + 2]
+    assert any("--model is None" in p for p in gt.check_argv(argv, FROZEN))
+
+
+def test_the_gate_checks_every_cell_of_a_plan_and_records_it(world, tmp_path):
+    (world["dir"] / "freeze.values.json").write_text(
+        json.dumps({"explicit_values": {"vertex_runtime": json.dumps(RUNTIME), **FROZEN}}),
+        encoding="utf-8",
+    )
+    good = {"invocations": [{"method": "a", "condition": "full", "argv": _cell()}]}
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps(good), encoding="utf-8")
+    result = gt.gate(world["freeze"], exp_data=None, env={}, plan=plan)
+    assert (
+        result["passed"] is True and result["plan_cells"] == 1 and len(result["plan_sha256"]) == 64
+    )
+    bad = {
+        "invocations": [
+            {"method": "a", "condition": "full", "argv": _cell()},
+            {"method": "b", "condition": "full", "argv": _cell(model="other")},
+        ]
+    }
+    plan.write_text(json.dumps(bad), encoding="utf-8")
+    result = gt.gate(world["freeze"], exp_data=None, env={}, plan=plan)
+    assert result["passed"] is False and result["problems"][0].startswith("cell 2 (b/full)")
+    plan.write_text("{}", encoding="utf-8")
+    assert any(
+        "cannot be checked" in p
+        for p in gt.gate(world["freeze"], exp_data=None, env={}, plan=plan)["problems"]
+    )
