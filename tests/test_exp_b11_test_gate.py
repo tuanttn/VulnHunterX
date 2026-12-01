@@ -137,27 +137,39 @@ FROZEN = {
 
 @pytest.fixture()
 def cells(tmp_path):
-    """Valid cells built by the real builder, and the frozen entries that fit them."""
+    """Valid cells built by the real builder, and the frozen entries and ids that fit them."""
     manifest = tmp_path / "manifest.jsonl"
     manifest.write_text('{"alert_id": "a"}\n', encoding="utf-8")
+    manifest_mc = tmp_path / "manifest_mc.jsonl"
+    manifest_mc.write_text('{"alert_id": "a", "mc": true}\n', encoding="utf-8")
+    ids_file = tmp_path / "ids.txt"
+    ids_file.write_text("a\nb\n", encoding="utf-8")
     suffixes = tuple(
         json.loads(gt.freeze_tool.SPEC_PATH.read_text(encoding="utf-8"))["text_suffixes"]
     )
     entries = {
-        "ext/owasp_manifest": gt.freeze_tool._digest(manifest.read_bytes(), ".jsonl", suffixes)
+        "ext/owasp_manifest": gt.freeze_tool._digest(manifest.read_bytes(), ".jsonl", suffixes),
+        "ext/owasp_manifest_mc": gt.freeze_tool._digest(
+            manifest_mc.read_bytes(), ".jsonl", suffixes
+        ),
     }
+    run_root = tmp_path.parent / (tmp_path.name + "_runs")  # outside the repository
+    run_root.mkdir()
 
     def make(method="enforced", condition="full", **over):
         approach, route = {m: (a, r) for m, a, r, _, _ in METHODS}[method]
         inv = build_invocation(
             method, approach, route, 3, condition,
-            run_dir=tmp_path / "r", level=4, manifest=manifest, manifest_mc=manifest,
-            smoke_ids=tmp_path / "ids", n_alerts=1, repos_dir=gt.REPO_ROOT / "repos",
+            run_dir=over.get("run_dir", run_root / "r"), level=4, manifest=manifest, manifest_mc=manifest_mc,
+            smoke_ids=ids_file, n_alerts=1, repos_dir=gt.REPO_ROOT / "repos",
             output_dir=gt.REPO_ROOT / "output", model=over.get("model", "m-1"),
             dry_run=over.get("dry_run", False),
         )  # fmt: skip
         return {"method": method, "condition": condition, "argv": list(inv.argv)}
 
+    make.ids = {"a", "b"}
+    make.dir = tmp_path
+    make.ids_file = ids_file
     return make, entries
 
 
@@ -167,7 +179,7 @@ def test_the_arguments_the_builders_give_match_the_frozen_values(cells):
         for condition in ("full", "function-only", "misleading-comment"):
             if method == "single_call" and condition != "full":
                 continue
-            assert gt.check_cell(make(method, condition), FROZEN, entries) == []
+            assert gt.check_cell(make(method, condition), FROZEN, entries, make.ids) == []
 
 
 @pytest.mark.parametrize(
@@ -199,7 +211,7 @@ def test_a_cell_that_departs_from_the_frozen_values_is_named(cells, mutate, mess
     make, entries = cells
     cell = make()
     mutate(cell["argv"])
-    assert any(message in p for p in gt.check_cell(cell, FROZEN, entries))
+    assert any(message in p for p in gt.check_cell(cell, FROZEN, entries, make.ids))
 
 
 def test_a_manifest_or_directory_that_is_not_the_frozen_one_is_named(cells, tmp_path):
@@ -209,12 +221,88 @@ def test_a_manifest_or_directory_that_is_not_the_frozen_one_is_named(cells, tmp_
     other = tmp_path / "other.jsonl"
     other.write_text('{"alert_id": "b"}\n', encoding="utf-8")
     cell["argv"][i] = f"manifest={other}"
-    assert any("not one of the frozen manifests" in p for p in gt.check_cell(cell, FROZEN, entries))
+    assert any(
+        "not the frozen manifest" in p for p in gt.check_cell(cell, FROZEN, entries, make.ids)
+    )
     cell = make()
     cell["argv"] = [
         a if not a.startswith("repos_dir=") else f"repos_dir={tmp_path}" for a in cell["argv"]
     ]
-    assert any("repos_dir" in p for p in gt.check_cell(cell, FROZEN, entries))
+    assert any("repos_dir" in p for p in gt.check_cell(cell, FROZEN, entries, make.ids))
+
+
+def test_the_manifest_must_be_the_one_of_the_cells_condition(cells, tmp_path):
+    make, entries = cells
+    cell = make("enforced", "misleading-comment")  # the builder gives it the mc manifest
+    assert gt.check_cell(cell, FROZEN, entries, make.ids) == []
+    cell["argv"][cell["argv"].index(f"manifest={tmp_path / 'manifest_mc.jsonl'}")] = (
+        f"manifest={tmp_path / 'manifest.jsonl'}"
+    )
+    assert any(
+        "frozen manifest of its condition" in p
+        for p in gt.check_cell(cell, FROZEN, entries, make.ids)
+    )
+    cell = make("enforced", "full")
+    cell["argv"][cell["argv"].index(f"manifest={tmp_path / 'manifest.jsonl'}")] = (
+        f"manifest={tmp_path / 'manifest_mc.jsonl'}"
+    )
+    assert any(
+        "frozen manifest of its condition" in p
+        for p in gt.check_cell(cell, FROZEN, entries, make.ids)
+    )
+
+
+def test_the_population_is_the_approved_list_and_nothing_else(cells, tmp_path):
+    make, entries = cells
+    cell = make()
+    short = tmp_path / "short.txt"
+    short.write_text("a\n", encoding="utf-8")
+    cell["argv"][cell["argv"].index("--only-entries") + 1] = str(short)
+    assert any(
+        "lists 1 alerts, not the 2 approved" in p
+        for p in gt.check_cell(cell, FROZEN, entries, make.ids)
+    )
+    cell = make()
+    i = cell["argv"].index("--only-entries")
+    del cell["argv"][i : i + 2]
+    assert any(
+        "--only-entries is missing" in p for p in gt.check_cell(cell, FROZEN, entries, make.ids)
+    )
+
+
+@pytest.mark.parametrize(
+    "option", ["call_log=frozen.java", "snippet_window=1", "strict_hash=false"]
+)
+def test_an_option_key_the_builder_does_not_write_is_refused(cells, option):
+    make, entries = cells
+    cell = make()
+    cell["argv"] += ["--approach-option", option]
+    assert any(
+        "is not one the batch builder writes" in p
+        for p in gt.check_cell(cell, FROZEN, entries, make.ids)
+    )
+    cell = make()
+    cell["argv"] += ["--dataset-option", option]
+    assert any("dataset option" in p for p in gt.check_cell(cell, FROZEN, entries, make.ids))
+
+
+def test_the_run_directory_is_fresh_and_outside_the_repository(cells, tmp_path):
+    make, entries = cells
+    inside = make(run_dir=gt.REPO_ROOT / "docs" / "x")
+    assert any(
+        "inside the repository" in p for p in gt.check_cell(inside, FROZEN, entries, make.ids)
+    )
+    used = tmp_path.parent / (tmp_path.name + "_runs") / "used"
+    used.mkdir()
+    (used / "alert-manifest_x_results.json").write_text("{}", encoding="utf-8")
+    cell = make(run_dir=used)
+    assert any(
+        "already holds checkpoints" in p for p in gt.check_cell(cell, FROZEN, entries, make.ids)
+    )
+    cell = make()
+    i = cell["argv"].index("--run-dir")
+    del cell["argv"][i : i + 2]
+    assert any("--run-dir is missing" in p for p in gt.check_cell(cell, FROZEN, entries, make.ids))
 
 
 def test_a_missing_model_is_not_filled_from_the_environment(cells):
@@ -256,7 +344,7 @@ def test_the_gate_checks_every_cell_of_a_plan_and_records_it(world, tmp_path, ce
     plan.write_text(
         json.dumps({"invocations": [make("enforced"), make("prompt_only")]}), encoding="utf-8"
     )
-    result = gt.gate(freeze, exp_data=None, env={}, plan=plan)
+    result = gt.gate(freeze, exp_data=None, env={}, plan=plan, ids_file=make.ids_file)
     assert (
         result["passed"] is True and result["plan_cells"] == 2 and len(result["plan_sha256"]) == 64
     )
@@ -268,7 +356,7 @@ def test_the_gate_checks_every_cell_of_a_plan_and_records_it(world, tmp_path, ce
         json.dumps({"invocations": [make("enforced"), make("prompt_only", model="other")]}),
         encoding="utf-8",
     )
-    result = gt.gate(freeze, exp_data=None, env={}, plan=plan)
+    result = gt.gate(freeze, exp_data=None, env={}, plan=plan, ids_file=make.ids_file)
     assert result["passed"] is False and result["problems"][0].startswith(
         "cell 2 (prompt_only/full)"
     )

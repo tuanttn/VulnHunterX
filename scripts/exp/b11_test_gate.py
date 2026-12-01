@@ -17,7 +17,10 @@ It fails (exit 1) when any of these holds:
   arguments differ from the frozen values: model, provider, temperature, seed, iteration
   budget, parallel sessions, NMD handling, forced decision, a dry run in a real batch, a
   manifest that is not a frozen one, a repository or output directory that is not the
-  repository's own, any argument the batch builders do not write (no abbreviation, no
+  repository's own and a run directory outside it that holds no checkpoint, the approved
+  alert list as the exact ``--only-entries`` set, the manifest of the cell's condition, any
+  option key the batch builders do not write (``call_log``, ``snippet_window``...), any argument
+  the batch builders do not write (no abbreviation, no
   ``--flag=value``, no ``--limit``, ``--no-retry-failed`` or ``--resume``), and a method whose
   approach, route, condition or context scope do not belong together. The record lists the
   repeats of every cell, to be read against the run matrix of plan v3.3 section 5.3.
@@ -38,7 +41,7 @@ import hashlib
 import json
 import os
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -46,6 +49,7 @@ from unittest import mock
 from dotenv import load_dotenv
 
 from scripts.exp import freeze as freeze_tool
+from scripts.exp.b5_data import load_sample
 from scripts.exp.b9_smoke_run import DATASET, METHODS, SCOPE, SmokeError, code_state
 from scripts.exp.b10_pilot_run import EMPTY_DIFF_SHA256, runtime_settings
 from scripts.exp.freeze import REPO_ROOT
@@ -60,6 +64,7 @@ def gate(
     env: Mapping[str, str] | None = None,
     dotenv: Path | None = None,
     plan: Path | None = None,
+    ids_file: Path | None = None,
 ) -> dict[str, Any]:
     effective = effective_env(
         os.environ if env is None else env, REPO_ROOT / ".env" if dotenv is None else dotenv
@@ -93,7 +98,10 @@ def gate(
     if plan is not None:
         try:
             entries = freeze_tool.parse(freeze.read_text(encoding="utf-8"))
-            problems += check_plan(plan, meta["explicit_values"], entries)
+            if ids_file is None:
+                problems.append("--plan needs --ids: the approved list of alerts")
+            approved = None if ids_file is None else set(load_sample(ids_file))
+            problems += check_plan(plan, meta["explicit_values"], entries, approved)
             summary = plan_summary(plan)
             cells = len(json.loads(plan.read_text(encoding="utf-8"))["invocations"])
         except (OSError, ValueError, KeyError, TypeError) as exc:
@@ -120,6 +128,17 @@ SINGLE_FLAGS = (
 )  # fmt: skip
 REPEATED_FLAGS = ("--dataset-option", "--approach-option")
 BARE_FLAGS = ("--quiet", "--no-force-decision", "--dry-run")
+
+
+# The option keys the batch builder writes. Any other key (``call_log``, ``snippet_window``,
+# a second ``repos_dir``...) changes what a cell reads or writes and is refused.
+APPROACH_OPTION_KEYS = frozenset(
+    {
+        "temperature", "seed", "route", "context_scope", "max_iterations", "force_decision",
+        "require_context", "repos_dir", "output_dir", "citation_quote_check", "policy_rules_prompt",
+    }
+)  # fmt: skip
+DATASET_OPTION_KEYS = frozenset({"manifest", "repos_dir"})
 
 
 def _parse_argv(argv: Sequence[str]) -> tuple[dict[str, list[str]], list[str]]:
@@ -158,10 +177,17 @@ def _key_values(items: Sequence[str], what: str) -> tuple[dict[str, str], list[s
     return out, problems
 
 
-def _manifest_hashes(entries: Mapping[str, str]) -> set[str]:
-    return {
-        digest for name, digest in entries.items() if name.startswith("ext/") and "manifest" in name
-    }
+def _manifest_hashes(entries: Mapping[str, str], *, misleading: bool | None = None) -> set[str]:
+    """Hashes of the frozen manifests: the misleading-comment copies (``*manifest_mc``), the
+    others, or all of them when ``misleading`` is None."""
+    out: set[str] = set()
+    for name, digest in entries.items():
+        if not (name.startswith("ext/") and "manifest" in name):
+            continue
+        is_mc = name.endswith("manifest_mc")
+        if misleading is None or misleading == is_mc:
+            out.add(digest)
+    return out
 
 
 def _same_path(value: str | None, target: Path) -> bool:
@@ -172,12 +198,17 @@ def check_argv(
     argv: Sequence[str],
     frozen: Mapping[str, str],
     entries: Mapping[str, str] | None = None,
+    *,
+    ids: Collection[str] | None = None,
+    condition: str | None = None,
 ) -> list[str]:
     """Differences between the harness arguments of one cell and the frozen values.
 
     ``entries`` are the frozen hashes: the manifest of the cell must be one of the frozen
     manifests, and the repository and context directories must be the repository's own,
-    which the freeze hashes."""
+    which the freeze hashes. ``ids`` is the approved population: ``--only-entries`` must be
+    present and list exactly these alerts. ``condition`` pairs the manifest with the condition
+    (the misleading-comment copy for that condition only)."""
     flags, problems = _parse_argv(argv)
 
     def one(flag: str) -> str | None:
@@ -199,6 +230,14 @@ def check_argv(
     options, more = _key_values(flags.get("--approach-option", []), "approach option")
     dataset, more2 = _key_values(flags.get("--dataset-option", []), "dataset option")
     problems += more + more2
+    problems += [
+        f"approach option {k} is not one the batch builder writes"
+        for k in sorted(set(options) - APPROACH_OPTION_KEYS)
+    ]
+    problems += [
+        f"dataset option {k} is not one the batch builder writes"
+        for k in sorted(set(dataset) - DATASET_OPTION_KEYS)
+    ]
     wanted = {"temperature": frozen["temperature"], "seed": "none"}
     if one("--approach") == "vulnhunterx-repo":
         wanted |= {
@@ -234,17 +273,52 @@ def check_argv(
             )
         except (OSError, ValueError, KeyError, TypeError):
             digest = None
-        if digest is None or digest not in _manifest_hashes(entries):
-            problems.append("the manifest of the cell is not one of the frozen manifests")
+        misleading = None if condition is None else condition == "misleading-comment"
+        if digest is None or digest not in _manifest_hashes(entries, misleading=misleading):
+            problems.append(
+                "the manifest of the cell is not the frozen manifest of its condition"
+                if condition is not None
+                else "the manifest of the cell is not one of the frozen manifests"
+            )
+    only = one("--only-entries")
+    if ids is not None:
+        if only is None:
+            problems.append(
+                "--only-entries is missing: the cell would run every alert of the manifest"
+            )
+        else:
+            try:
+                listed = set(load_sample(Path(only)))
+            except (OSError, ValueError) as exc:
+                problems.append(f"--only-entries cannot be read: {exc}")
+            else:
+                if listed != set(ids):
+                    problems.append(
+                        f"--only-entries lists {len(listed)} alerts, not the {len(set(ids))} approved ones"
+                    )
+    run_dir = one("--run-dir")
+    if run_dir is None:
+        problems.append("--run-dir is missing")
+    else:
+        target = Path(run_dir).resolve()
+        if target == REPO_ROOT.resolve() or REPO_ROOT.resolve() in target.parents:
+            problems.append("--run-dir is inside the repository, which holds the frozen files")
+        elif target.is_dir() and any(target.glob("*_results.json")):
+            problems.append(
+                "--run-dir already holds checkpoints: a batch starts in an empty directory"
+            )
     return problems
 
 
 def check_cell(
-    cell: Mapping[str, Any], frozen: Mapping[str, str], entries: Mapping[str, str] | None
+    cell: Mapping[str, Any],
+    frozen: Mapping[str, str],
+    entries: Mapping[str, str] | None,
+    ids: Collection[str] | None = None,
 ) -> list[str]:
     """Arguments of one plan cell, and the cell's method, route and condition against each other."""
     argv = list(cell["argv"])
-    problems = check_argv(argv, frozen, entries)
+    problems = check_argv(argv, frozen, entries, ids=ids, condition=cell.get("condition"))
     flags, _ = _parse_argv(argv)
     spec = {m: (approach, route) for m, approach, route, _, _ in METHODS}.get(
         str(cell.get("method"))
@@ -274,7 +348,10 @@ def check_cell(
 
 
 def check_plan(
-    plan: Path, frozen: Mapping[str, str], entries: Mapping[str, str] | None = None
+    plan: Path,
+    frozen: Mapping[str, str],
+    entries: Mapping[str, str] | None = None,
+    ids: Collection[str] | None = None,
 ) -> list[str]:
     cells = json.loads(plan.read_text(encoding="utf-8"))["invocations"]
     if not cells:
@@ -282,7 +359,7 @@ def check_plan(
     problems: list[str] = []
     for number, cell in enumerate(cells, 1):
         label = f"cell {number} ({cell.get('method')}/{cell.get('condition')})"
-        problems += [f"{label}: {p}" for p in check_cell(cell, frozen, entries)]
+        problems += [f"{label}: {p}" for p in check_cell(cell, frozen, entries, ids)]
     return problems
 
 
@@ -330,9 +407,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--freeze", type=Path, required=True)
     ap.add_argument("--exp-data", type=Path)
     ap.add_argument("--plan", type=Path, help="runner plan file whose cell arguments are checked")
+    ap.add_argument(
+        "--ids", type=Path, help="approved alert list (the frozen sample list for OWASP)"
+    )
     ap.add_argument("--record", type=Path, help="run directory that receives freeze_gate.json")
     args = ap.parse_args(argv)
-    result = gate(args.freeze, exp_data=args.exp_data, plan=args.plan)
+    result = gate(args.freeze, exp_data=args.exp_data, plan=args.plan, ids_file=args.ids)
     if args.record is not None:
         args.record.mkdir(parents=True, exist_ok=True)
         target = args.record / RECORD_FILE
