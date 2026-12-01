@@ -1,0 +1,285 @@
+"""OWASP test orchestrator (scripts/exp/b12_test_run.py): synthetic data, no model call."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+
+import pytest
+
+from scripts.exp import b11_test_gate as gt
+from scripts.exp import b12_test_run as tr
+from scripts.exp.b9_smoke_run import SmokeError
+
+FAMILIES = ("sqli", "cmdi", "pathtraver")
+
+
+def _row(alert: str, family: str, label: str, mc: bool = False) -> dict:
+    return {
+        "alert_id": alert,
+        "family": family,
+        "label": label,
+        "rule_id": "java/x",
+        "source_case": f"case-{alert}",
+        "cwe_ids": ["CWE-89"],
+        "copy_name": "shopapp-java-mc" if mc else "shopapp-java",
+        "file": "A.java",
+        "line": 3,
+    }
+
+
+@pytest.fixture()
+def world(tmp_path, monkeypatch):
+    rows = [(f"a{i}", FAMILIES[i % 3], "genuine" if i % 2 else "false_alarm") for i in range(6)]
+    exp = tmp_path / "exp"
+    (exp / "work" / "test").mkdir(parents=True)
+    manifest = exp / "manifest.jsonl"
+    manifest_mc = exp / "manifest_mc.jsonl"
+    manifest.write_text("".join(json.dumps(_row(*r)) + "\n" for r in rows), encoding="utf-8")
+    manifest_mc.write_text(
+        "".join(json.dumps(_row(*r, mc=True)) + "\n" for r in rows), encoding="utf-8"
+    )
+    sample = exp / "work" / "test" / "owasp_sample.jsonl"
+    sample.write_text(
+        "".join(json.dumps({"alert_id": r[0]}) + "\n" for r in rows), encoding="utf-8"
+    )
+    digest = hashlib.sha256(sample.read_bytes()).hexdigest()
+    (sample.parent / (sample.name + ".sha256")).write_text(
+        f"{digest}  {sample.name}\n", encoding="utf-8"
+    )
+    freeze = tmp_path / "freeze" / "freeze.sha256"
+    freeze.parent.mkdir()
+    freeze.write_text("# freeze.sha256 format 1\n", encoding="utf-8")
+    values = {
+        "model_id": "m-1", "provider": "vertex", "hard_condition": "function-only",
+        "parallel_sessions": "4", "temperature": "none", "max_iterations": "5",
+        "nmd_handling": "exclude",
+    }  # fmt: skip
+    (freeze.parent / "freeze.values.json").write_text(
+        json.dumps({"explicit_values": values}), encoding="utf-8"
+    )
+    monkeypatch.setattr(
+        tr,
+        "code_state",
+        lambda: {"commit": "c0ffee", "diff_sha256": gt.EMPTY_DIFF_SHA256, "untracked": {}},
+    )
+    monkeypatch.setattr(tr, "input_hashes", lambda a, i: {"stub": True})
+    monkeypatch.setattr(tr, "input_problems", lambda a, i: [])
+    monkeypatch.setattr(tr, "runtime_settings", lambda: {"stub": True})
+    monkeypatch.setattr(tr, "preflight_problems", lambda a: [])
+    return {
+        "exp": exp, "manifest": manifest, "manifest_mc": manifest_mc, "sample": sample,
+        "freeze": freeze, "root": tmp_path / "results", "ids": exp / "work" / "test" / "owasp_ids.txt",
+        "rows": rows, "tmp": tmp_path,
+    }  # fmt: skip
+
+
+def _args(world, **over):
+    base = {
+        "results_root": world["root"], "freeze": world["freeze"], "exp_data": world["exp"],
+        "approved_sha256": "ab" * 32, "sample_list": world["sample"], "ids_file": world["ids"],
+        "manifest": world["manifest"], "manifest_mc": world["manifest_mc"],
+        "repos_dir": gt.REPO_ROOT / "repos", "output_dir": gt.REPO_ROOT / "output",
+        "expect_size": 6, "max_failed_share": 0.1, "execute": False, "dry_run": False,
+    }  # fmt: skip
+    return argparse.Namespace(**{**base, **over})
+
+
+def _cli(world, *extra):
+    return [
+        "--results-root", str(world["root"]), "--freeze", str(world["freeze"]),
+        "--exp-data", str(world["exp"]), "--sample-list", str(world["sample"]),
+        "--ids-file", str(world["ids"]), "--manifest", str(world["manifest"]),
+        "--manifest-mc", str(world["manifest_mc"]), "--expect-size", "6", *extra,
+    ]  # fmt: skip
+
+
+def _plan(world):
+    values = tr.frozen_values(world["freeze"])
+    ids = tr.ensure_ids_file(world["sample"], world["ids"])
+    return tr.build_plan(_args(world), values, len(ids), "2026-12-02"), values, ids
+
+
+def test_the_matrix_is_the_one_of_plan_5_3_with_15_runs_per_alert(world):
+    plan, _, ids = _plan(world)
+    assert len(plan) == 15 and sum(c.runs for c in plan) == 15 * len(ids)
+    by = {}
+    for c in plan:
+        by.setdefault((c.method, c.condition), []).append(c.first_repeat)
+    assert {k: sorted(v) for k, v in by.items()} == {
+        ("enforced", "full"): [1, 2, 3], ("prompt_only", "full"): [1, 2, 3],
+        ("enforced", "function-only"): [1, 2, 3], ("prompt_only", "function-only"): [1, 2, 3],
+        ("no_requirements", "full"): [1], ("no_requirements", "function-only"): [1],
+        ("single_call", "full"): [1],
+    }  # fmt: skip
+
+
+def test_the_variants_alternate_inside_a_repeat_and_the_single_call_goes_last(world):
+    plan, _, _ = _plan(world)
+    full = [c for c in plan if c.condition == "full" and c.method in ("enforced", "prompt_only")]
+    firsts = [full[i].method for i in range(0, 6, 2)]  # who goes first in repeats 1, 2, 3
+    assert firsts[0] != firsts[1] != firsts[2]
+    for i in range(0, 6, 2):  # one repeat: the two variants back to back, same repeat number
+        assert {full[i].method, full[i + 1].method} == {"enforced", "prompt_only"}
+        assert full[i].first_repeat == full[i + 1].first_repeat
+    assert plan[-1].method == "single_call" and plan[-1].condition == "full"
+    assert [c.condition for c in plan[:7]] == [
+        "full"
+    ] * 7  # all of full context, then the hard condition
+
+
+def test_everything_in_a_cell_comes_from_the_freeze_not_from_an_option(world):
+    plan, values, _ = _plan(world)
+    for cell in plan:
+        argv = list(cell.argv)
+        assert argv[argv.index("--model") + 1] == "m-1"
+        assert argv[argv.index("-j") + 1] == "4" and "temperature=none" in argv
+    assert {c.condition for c in plan} == {"full", "function-only"}
+    # the hard condition of the freeze decides the second condition
+    (world["freeze"].parent / "freeze.values.json").write_text(
+        json.dumps({"explicit_values": {**values, "hard_condition": "misleading-comment"}}),
+        encoding="utf-8",
+    )
+    plan2 = tr.build_plan(_args(world), tr.frozen_values(world["freeze"]), 6, "2026-12-02")
+    assert {c.condition for c in plan2} == {"full", "misleading-comment"}
+    mc = next(c for c in plan2 if c.condition == "misleading-comment")
+    assert f"manifest={world['manifest_mc']}" in mc.argv
+
+
+@pytest.mark.parametrize(
+    ("edit", "message"),
+    [({"hard_condition": "full"}, "not a hard condition"), ({"provider": "openai"}, "provider"), ({"model_id": ""}, "no value model_id")],
+)  # fmt: skip
+def test_a_freeze_without_usable_values_is_refused(world, edit, message):
+    values = json.loads((world["freeze"].parent / "freeze.values.json").read_text("utf-8"))
+    values["explicit_values"].update(edit)
+    (world["freeze"].parent / "freeze.values.json").write_text(json.dumps(values), encoding="utf-8")
+    with pytest.raises(SmokeError, match=message):
+        tr.frozen_values(world["freeze"])
+
+
+def test_the_id_file_is_made_from_the_sample_and_never_reused_when_it_differs(world):
+    ids = tr.ensure_ids_file(world["sample"], world["ids"])
+    assert world["ids"].read_text(encoding="utf-8") == "".join(f"{a}\n" for a in sorted(ids))
+    assert tr.ensure_ids_file(world["sample"], world["ids"]) == ids  # same content: fine
+    world["ids"].write_text("a0\n", encoding="utf-8")
+    with pytest.raises(SmokeError, match="differs from the sample list"):
+        tr.ensure_ids_file(world["sample"], world["ids"])
+    world["sample"].write_text(
+        world["sample"].read_text("utf-8") + '{"alert_id": "zz"}\n', encoding="utf-8"
+    )
+    with pytest.raises(SmokeError, match="does not match"):
+        tr.ensure_ids_file(world["sample"], world["tmp"] / "other_ids.txt")
+
+
+def test_the_population_must_be_in_both_manifests_with_the_same_identity(world):
+    ids = [r[0] for r in world["rows"]]
+    tr.validate_population(_args(world), ids)
+    with pytest.raises(SmokeError, match="expected 7"):
+        tr.validate_population(_args(world, expect_size=7), ids)
+    with pytest.raises(SmokeError, match="not in --manifest"):
+        tr.validate_population(_args(world, expect_size=None), [*ids, "zz"])
+    lines = world["manifest_mc"].read_text("utf-8").splitlines()
+    bad = json.loads(lines[0])
+    bad["label"] = "false_alarm" if bad["label"] == "genuine" else "genuine"
+    world["manifest_mc"].write_text(
+        "\n".join([json.dumps(bad), *lines[1:]]) + "\n", encoding="utf-8"
+    )
+    with pytest.raises(SmokeError, match="'label' differs"):
+        tr.validate_population(_args(world), ids)
+
+
+def test_nothing_runs_without_execute_and_the_plan_goes_to_the_results_root(
+    world, capsys, monkeypatch
+):
+    monkeypatch.setattr(tr, "execute", lambda *a: pytest.fail("must not run"))
+    assert tr.main(_cli(world)) == 0
+    out = capsys.readouterr().out
+    assert "15 invocations, 90 runs" in out and "nothing run" in out
+    assert len(list(world["root"].glob("*_plan_test_plan.json"))) == 1
+
+
+def test_a_dry_run_skips_the_gate_and_has_its_own_directory(world, monkeypatch):
+    called = []
+    monkeypatch.setattr(tr, "execute", lambda plan, ids, args: called.append(len(plan)) or 0)
+    monkeypatch.setattr(gt, "main", lambda a: pytest.fail("a dry run has no gate"))
+    assert tr.main(_cli(world, "--execute", "--dry-run")) == 0
+    assert called == [15]
+    (run,) = [p for p in world["root"].iterdir() if p.is_dir()]
+    assert "dryrun_test_owasp" in run.name and (run / tr.PLAN_FILE).is_file()
+
+
+def test_a_real_run_needs_the_approved_hash(world, capsys):
+    with pytest.raises(SystemExit):
+        tr.main(_cli(world, "--execute"))
+    assert "--approved-sha256 is required" in capsys.readouterr().err
+
+
+def test_a_real_run_calls_the_gate_on_its_plan_before_anything_runs(world, monkeypatch):
+    seen = {}
+
+    def fake_gate(argv):
+        seen["argv"] = list(argv)
+        run_dir = argv[argv.index("--record") + 1]
+        assert sorted(p.name for p in __import__("pathlib").Path(run_dir).iterdir()) == [
+            tr.PLAN_FILE
+        ]
+        return 0
+
+    monkeypatch.setattr(gt, "main", fake_gate)
+    monkeypatch.setattr(tr, "execute", lambda plan, ids, args: 0)
+    assert tr.main(_cli(world, "--execute", "--approved-sha256", "ab" * 32)) == 0
+    argv = seen["argv"]
+    assert argv[argv.index("--approved-sha256") + 1] == "ab" * 32
+    assert argv[argv.index("--ids") + 1] == str(world["sample"])
+    assert argv[argv.index("--plan") + 1].endswith(tr.PLAN_FILE)
+
+
+def test_a_failed_gate_gives_the_directory_back_and_keeps_the_record(world, monkeypatch, capsys):
+    def failing_gate(argv):
+        run_dir = __import__("pathlib").Path(argv[argv.index("--record") + 1])
+        (run_dir / "freeze_gate.json").write_text('{"passed": false}', encoding="utf-8")
+        return 1
+
+    monkeypatch.setattr(gt, "main", failing_gate)
+    monkeypatch.setattr(tr, "execute", lambda *a: pytest.fail("must not run"))
+    assert tr.main(_cli(world, "--execute", "--approved-sha256", "ab" * 32)) == 2
+    assert "gate failed" in capsys.readouterr().err
+    assert [p for p in world["root"].iterdir() if p.is_dir()] == []  # the directory is free again
+    assert len(list(world["root"].glob("*_failed_freeze_gate.json"))) == 1  # the record stays
+
+
+def test_a_run_directory_in_use_is_refused(world, monkeypatch, capsys):
+    monkeypatch.setattr(gt, "main", lambda a: 0)
+    monkeypatch.setattr(tr, "execute", lambda *a: 0)
+    args = _cli(world, "--execute", "--approved-sha256", "ab" * 32)
+    assert tr.main(args) == 0
+    assert tr.main(args) == 2 and "already in use" in capsys.readouterr().err
+
+
+def test_the_plan_of_the_orchestrator_passes_the_gates_own_check(world):
+    plan, values, ids = _plan(world)
+    suffixes = tuple(json.loads(gt.freeze_tool.SPEC_PATH.read_text("utf-8"))["text_suffixes"])
+    d = gt.freeze_tool._digest
+    entries = {
+        "ext/owasp_manifest": d(world["manifest"].read_bytes(), ".jsonl", suffixes),
+        "ext/owasp_manifest_mc": d(world["manifest_mc"].read_bytes(), ".jsonl", suffixes),
+    }
+    run_dir = world["tmp"] / "runs" / "fresh"
+    run_dir.mkdir(parents=True)
+    cells = [
+        {
+            "method": c.method,
+            "condition": c.condition,
+            "argv": [str(a).replace(str(plan[0].run_dir), str(run_dir)) for a in c.argv],
+        }
+        for c in plan
+    ]  # the run directory of the plan is moved outside the repository for the check
+    frozen = {**values}
+    problems = [
+        p
+        for cell in cells
+        for p in gt.check_cell(cell, frozen, entries, set(ids), "test_plan.json")
+    ]
+    assert problems == []
