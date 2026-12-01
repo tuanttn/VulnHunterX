@@ -139,9 +139,11 @@ FROZEN = {
 def cells(tmp_path):
     """Valid cells built by the real builder, and the frozen entries and ids that fit them."""
     manifest = tmp_path / "manifest.jsonl"
-    manifest.write_text('{"alert_id": "a"}\n', encoding="utf-8")
+    manifest.write_text('{"alert_id": "a"}\n{"alert_id": "b"}\n', encoding="utf-8")
     manifest_mc = tmp_path / "manifest_mc.jsonl"
-    manifest_mc.write_text('{"alert_id": "a", "mc": true}\n', encoding="utf-8")
+    manifest_mc.write_text(
+        '{"alert_id": "a", "mc": true}\n{"alert_id": "b", "mc": true}\n', encoding="utf-8"
+    )
     ids_file = tmp_path / "ids.txt"
     ids_file.write_text("a\nb\n", encoding="utf-8")
     suffixes = tuple(
@@ -294,10 +296,10 @@ def test_the_run_directory_is_fresh_and_outside_the_repository(cells, tmp_path):
     )
     used = tmp_path.parent / (tmp_path.name + "_runs") / "used"
     used.mkdir()
-    (used / "alert-manifest_x_results.json").write_text("{}", encoding="utf-8")
+    (used / "run_config.json").write_text("{}", encoding="utf-8")  # old logs, no checkpoint
     cell = make(run_dir=used)
     assert any(
-        "already holds checkpoints" in p for p in gt.check_cell(cell, FROZEN, entries, make.ids)
+        "--run-dir is not empty" in p for p in gt.check_cell(cell, FROZEN, entries, make.ids)
     )
     cell = make()
     i = cell["argv"].index("--run-dir")
@@ -335,6 +337,10 @@ def test_the_route_scope_and_condition_must_belong_to_the_method(cells):
 def test_the_gate_checks_every_cell_of_a_plan_and_records_it(world, tmp_path, cells):
     make, entries = cells
     freeze = world["freeze"]
+    entries = {
+        **entries,
+        "ext/sample_list": gt.freeze_tool._digest(make.ids_file.read_bytes(), ".txt", (".txt",)),
+    }
     freeze.write_text(gt.freeze_tool.render(entries), encoding="utf-8")
     (world["dir"] / "freeze.values.json").write_text(
         json.dumps({"explicit_values": {"vertex_runtime": json.dumps(RUNTIME), **FROZEN}}),
@@ -365,3 +371,68 @@ def test_the_gate_checks_every_cell_of_a_plan_and_records_it(world, tmp_path, ce
         "cannot be checked" in p
         for p in gt.gate(freeze, exp_data=None, env={}, plan=plan)["problems"]
     )
+
+
+def test_the_id_file_is_read_as_the_harness_reads_it(cells, tmp_path):
+    make, entries = cells
+    cell = make()
+    jsonl = tmp_path / "jsonl_ids.txt"
+    jsonl.write_text('{"alert_id": "a"}\n{"alert_id": "b"}\n', encoding="utf-8")
+    cell["argv"][cell["argv"].index("--only-entries") + 1] = str(jsonl)
+    # the harness would take each JSON object for a literal id and select nothing
+    assert any("approved" in p for p in gt.check_cell(cell, FROZEN, entries, make.ids))
+    commented = tmp_path / "commented_ids.txt"
+    commented.write_text("# approved\na\n\nb\n", encoding="utf-8")
+    cell = make()
+    cell["argv"][cell["argv"].index("--only-entries") + 1] = str(commented)
+    assert gt.check_cell(cell, FROZEN, entries, make.ids) == []
+
+
+def test_every_approved_alert_must_be_in_the_manifest_of_the_cell(cells):
+    make, entries = cells
+    problems = gt.check_cell(make(), FROZEN, entries, {"a", "b", "zz"})
+    assert any("approved alerts are not in the manifest" in p for p in problems)
+
+
+def test_the_approved_list_must_be_a_frozen_sample_list_and_not_empty(world, tmp_path, cells):
+    make, entries = cells
+    freeze = world["freeze"]
+    digest = gt.freeze_tool._digest(make.ids_file.read_bytes(), ".txt", (".txt",))
+    freeze.write_text(
+        gt.freeze_tool.render({**entries, "ext/sample_list": digest}), encoding="utf-8"
+    )
+    (world["dir"] / "freeze.values.json").write_text(
+        json.dumps({"explicit_values": {"vertex_runtime": json.dumps(RUNTIME), **FROZEN}}),
+        encoding="utf-8",
+    )
+    plan = tmp_path / "plan.json"
+    plan.write_text(json.dumps({"invocations": [make("enforced")]}), encoding="utf-8")
+    assert gt.gate(freeze, exp_data=None, env={}, plan=plan, ids_file=make.ids_file)["passed"]
+    subset = tmp_path / "subset.txt"
+    subset.write_text("a\n", encoding="utf-8")
+    result = gt.gate(freeze, exp_data=None, env={}, plan=plan, ids_file=subset)
+    assert any("not a frozen sample list" in p for p in result["problems"])
+    empty = tmp_path / "empty.txt"
+    empty.write_text("", encoding="utf-8")
+    result = gt.gate(freeze, exp_data=None, env={}, plan=plan, ids_file=empty)
+    assert any("lists no alert" in p for p in result["problems"])
+
+
+def test_an_input_inside_the_run_directory_is_refused_and_the_plan_file_is_allowed_there(
+    cells, tmp_path
+):
+    make, entries = cells
+    run = tmp_path.parent / (tmp_path.name + "_runs") / "fresh"
+    run.mkdir()
+    (run / "plan.json").write_text("{}", encoding="utf-8")
+    cell = make(run_dir=run)
+    assert gt.check_cell(cell, FROZEN, entries, make.ids, "plan.json") == []
+    assert any(
+        "--run-dir is not empty" in p
+        for p in gt.check_cell(cell, FROZEN, entries, make.ids, "other.json")
+    )
+    inside = run / "summary.json"
+    inside.write_text("a\nb\n", encoding="utf-8")
+    cell["argv"][cell["argv"].index("--only-entries") + 1] = str(inside)
+    problems = gt.check_cell(cell, FROZEN, entries, make.ids, "plan.json")
+    assert any("lies inside --run-dir" in p for p in problems)

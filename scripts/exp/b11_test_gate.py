@@ -17,8 +17,9 @@ It fails (exit 1) when any of these holds:
   arguments differ from the frozen values: model, provider, temperature, seed, iteration
   budget, parallel sessions, NMD handling, forced decision, a dry run in a real batch, a
   manifest that is not a frozen one, a repository or output directory that is not the
-  repository's own and a run directory outside it that holds no checkpoint, the approved
-  alert list as the exact ``--only-entries`` set, the manifest of the cell's condition, any
+  repository's own and a run directory outside it that is fresh (empty apart from the plan and gate records) and that holds none of the inputs, the approved
+  alert list (which must be a frozen sample list, and whose alerts must all be in the cell's manifest) as the exact
+  ``--only-entries`` set read as the harness reads it (one literal id per line), the manifest of the cell's condition, any
   option key the batch builders do not write (``call_log``, ``snippet_window``...), any argument
   the batch builders do not write (no abbreviation, no
   ``--flag=value``, no ``--limit``, ``--no-retry-failed`` or ``--resume``), and a method whose
@@ -100,7 +101,24 @@ def gate(
             entries = freeze_tool.parse(freeze.read_text(encoding="utf-8"))
             if ids_file is None:
                 problems.append("--plan needs --ids: the approved list of alerts")
-            approved = None if ids_file is None else set(load_sample(ids_file))
+            approved = None
+            if ids_file is not None:
+                approved = set(load_sample(ids_file))
+                suffixes = tuple(
+                    json.loads(freeze_tool.SPEC_PATH.read_text(encoding="utf-8"))["text_suffixes"]
+                )
+                digest = freeze_tool._digest(ids_file.read_bytes(), ids_file.suffix, suffixes)
+                frozen_lists = {
+                    d
+                    for name, d in entries.items()
+                    if name.startswith("ext/") and ("sample_list" in name or name.endswith("_ids"))
+                }
+                if digest not in frozen_lists:
+                    problems.append(
+                        "--ids is not a frozen sample list (its hash is not in the freeze)"
+                    )
+                if not approved:
+                    problems.append("--ids lists no alert")
             problems += check_plan(plan, meta["explicit_values"], entries, approved)
             summary = plan_summary(plan)
             cells = len(json.loads(plan.read_text(encoding="utf-8"))["invocations"])
@@ -190,6 +208,28 @@ def _manifest_hashes(entries: Mapping[str, str], *, misleading: bool | None = No
     return out
 
 
+def _harness_ids(path: Path) -> set[str]:
+    """``--only-entries`` as run_benchmark.py reads it: one literal id per line, blank lines and
+    ``#`` comments skipped. A JSON object per line is therefore a literal (and useless) id."""
+    return {
+        line.strip()
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    }
+
+
+def _manifest_ids(path: Path) -> set[str]:
+    return {
+        str(json.loads(line)["alert_id"])
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    }
+
+
+def _inside(path: str | None, directory: Path) -> bool:
+    return path is not None and directory in Path(path).resolve().parents
+
+
 def _same_path(value: str | None, target: Path) -> bool:
     return value is not None and Path(value).resolve() == target.resolve()
 
@@ -201,6 +241,7 @@ def check_argv(
     *,
     ids: Collection[str] | None = None,
     condition: str | None = None,
+    plan_name: str | None = None,
 ) -> list[str]:
     """Differences between the harness arguments of one cell and the frozen values.
 
@@ -274,6 +315,15 @@ def check_argv(
         except (OSError, ValueError, KeyError, TypeError):
             digest = None
         misleading = None if condition is None else condition == "misleading-comment"
+        if ids is not None and digest is not None:
+            try:
+                missing = set(ids) - _manifest_ids(Path(str(manifest)))
+            except (OSError, ValueError, KeyError, TypeError):
+                missing = set(ids)
+            if missing:
+                problems.append(
+                    f"{len(missing)} approved alerts are not in the manifest of the cell"
+                )
         if digest is None or digest not in _manifest_hashes(entries, misleading=misleading):
             problems.append(
                 "the manifest of the cell is not the frozen manifest of its condition"
@@ -288,7 +338,7 @@ def check_argv(
             )
         else:
             try:
-                listed = set(load_sample(Path(only)))
+                listed = _harness_ids(Path(only))
             except (OSError, ValueError) as exc:
                 problems.append(f"--only-entries cannot be read: {exc}")
             else:
@@ -303,10 +353,25 @@ def check_argv(
         target = Path(run_dir).resolve()
         if target == REPO_ROOT.resolve() or REPO_ROOT.resolve() in target.parents:
             problems.append("--run-dir is inside the repository, which holds the frozen files")
-        elif target.is_dir() and any(target.glob("*_results.json")):
-            problems.append(
-                "--run-dir already holds checkpoints: a batch starts in an empty directory"
+        elif target.exists():
+            allowed = {plan_name} if plan_name else set()
+            leftovers = (
+                [
+                    p.name
+                    for p in target.iterdir()
+                    if not p.name.startswith("freeze_gate") and p.name not in allowed
+                ]
+                if target.is_dir()
+                else ["(not a directory)"]
             )
+            if leftovers:
+                problems.append(
+                    "--run-dir is not empty: a batch starts in a fresh directory "
+                    f"({len(leftovers)} existing entries)"
+                )
+        for label, path in (("--only-entries", only), ("the manifest", dataset.get("manifest"))):
+            if _inside(path, target):
+                problems.append(f"{label} lies inside --run-dir, which the harness writes to")
     return problems
 
 
@@ -315,10 +380,13 @@ def check_cell(
     frozen: Mapping[str, str],
     entries: Mapping[str, str] | None,
     ids: Collection[str] | None = None,
+    plan_name: str | None = None,
 ) -> list[str]:
     """Arguments of one plan cell, and the cell's method, route and condition against each other."""
     argv = list(cell["argv"])
-    problems = check_argv(argv, frozen, entries, ids=ids, condition=cell.get("condition"))
+    problems = check_argv(
+        argv, frozen, entries, ids=ids, condition=cell.get("condition"), plan_name=plan_name
+    )
     flags, _ = _parse_argv(argv)
     spec = {m: (approach, route) for m, approach, route, _, _ in METHODS}.get(
         str(cell.get("method"))
@@ -359,7 +427,7 @@ def check_plan(
     problems: list[str] = []
     for number, cell in enumerate(cells, 1):
         label = f"cell {number} ({cell.get('method')}/{cell.get('condition')})"
-        problems += [f"{label}: {p}" for p in check_cell(cell, frozen, entries, ids)]
+        problems += [f"{label}: {p}" for p in check_cell(cell, frozen, entries, ids, plan.name)]
     return problems
 
 
