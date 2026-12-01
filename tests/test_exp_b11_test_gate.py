@@ -10,7 +10,7 @@ import pytest
 from dotenv import load_dotenv
 
 from scripts.exp import b11_test_gate as gt
-from scripts.exp.b9_smoke_run import SmokeError, build_invocation
+from scripts.exp.b9_smoke_run import METHODS, SmokeError, build_invocation
 
 RUNTIME = {"vertex_location": "global", "vertex_num_retries": "4", "litellm": "1.109.1"}
 
@@ -135,26 +135,39 @@ FROZEN = {
 }
 
 
-def _cell(approach="vulnhunterx-repo", route="auto", model="m-1", level=4, dry_run=False):
-    from pathlib import Path
+@pytest.fixture()
+def cells(tmp_path):
+    """Valid cells built by the real builder, and the frozen entries that fit them."""
+    manifest = tmp_path / "manifest.jsonl"
+    manifest.write_text('{"alert_id": "a"}\n', encoding="utf-8")
+    suffixes = tuple(
+        json.loads(gt.freeze_tool.SPEC_PATH.read_text(encoding="utf-8"))["text_suffixes"]
+    )
+    entries = {
+        "ext/owasp_manifest": gt.freeze_tool._digest(manifest.read_bytes(), ".jsonl", suffixes)
+    }
 
-    inv = build_invocation(
-        "enforced", approach, route, 3, "full",
-        run_dir=Path("r"), level=level, manifest=Path("m"), manifest_mc=Path("mc"),
-        smoke_ids=Path("ids"), n_alerts=1, repos_dir=Path("repos"), output_dir=Path("out"),
-        model=model, dry_run=dry_run,
-    )  # fmt: skip
-    return list(inv.argv)
+    def make(method="enforced", condition="full", **over):
+        approach, route = {m: (a, r) for m, a, r, _, _ in METHODS}[method]
+        inv = build_invocation(
+            method, approach, route, 3, condition,
+            run_dir=tmp_path / "r", level=4, manifest=manifest, manifest_mc=manifest,
+            smoke_ids=tmp_path / "ids", n_alerts=1, repos_dir=gt.REPO_ROOT / "repos",
+            output_dir=gt.REPO_ROOT / "output", model=over.get("model", "m-1"),
+            dry_run=over.get("dry_run", False),
+        )  # fmt: skip
+        return {"method": method, "condition": condition, "argv": list(inv.argv)}
+
+    return make, entries
 
 
-def test_the_arguments_the_builders_give_match_the_frozen_values():
-    for approach, route in (
-        ("vulnhunterx-repo", "auto"),
-        ("vulnhunterx-repo", "prompt-only"),
-        ("vulnhunterx-repo", "legacy"),
-        ("single-shot-cwe", None),
-    ):
-        assert gt.check_argv(_cell(approach, route), FROZEN) == []
+def test_the_arguments_the_builders_give_match_the_frozen_values(cells):
+    make, entries = cells
+    for method in ("enforced", "prompt_only", "no_requirements", "single_call"):
+        for condition in ("full", "function-only", "misleading-comment"):
+            if method == "single_call" and condition != "full":
+                continue
+            assert gt.check_cell(make(method, condition), FROZEN, entries) == []
 
 
 @pytest.mark.parametrize(
@@ -168,44 +181,99 @@ def test_the_arguments_the_builders_give_match_the_frozen_values():
         (lambda a: a.remove("--no-force-decision"), "--no-force-decision"),
         (lambda a: a.append("--dry-run"), "--dry-run"),
         (lambda a: a.__setitem__(a.index("citation_quote_check=true"), "citation_quote_check=false"), "citation_quote_check"),
+        # arguments the harness would read in another way than a token scan
+        (lambda a: a.append("--model=other"), "--model=other"),
+        (lambda a: a.extend(["--jobs", "8"]), "--jobs"),
+        (lambda a: a.append("--dry"), "--dry"),
+        (lambda a: a.extend(["--approach-option", " temperature=0.2"]), "approach option"),
+        (lambda a: a.extend(["--approach-option", "temperature=0.2"]), "more than once"),
+        (lambda a: a.extend(["--model", "m-1"]), "--model is given more than once"),
+        # inputs and retry policy
+        (lambda a: a.extend(["--limit", "1"]), "--limit"),
+        (lambda a: a.append("--no-retry-failed"), "--no-retry-failed"),
+        (lambda a: a.append("--resume"), "--resume"),
+        (lambda a: a.__setitem__(a.index("--anchor") + 1, "line"), "--anchor"),
     ],
 )  # fmt: skip
-def test_a_cell_that_departs_from_the_frozen_values_is_named(mutate, message):
-    argv = _cell()
-    mutate(argv)
-    assert any(message in p for p in gt.check_argv(argv, FROZEN))
+def test_a_cell_that_departs_from_the_frozen_values_is_named(cells, mutate, message):
+    make, entries = cells
+    cell = make()
+    mutate(cell["argv"])
+    assert any(message in p for p in gt.check_cell(cell, FROZEN, entries))
 
 
-def test_a_missing_model_is_not_filled_from_the_environment():
-    argv = _cell()
-    i = argv.index("--model")
-    del argv[i : i + 2]
-    assert any("--model is None" in p for p in gt.check_argv(argv, FROZEN))
+def test_a_manifest_or_directory_that_is_not_the_frozen_one_is_named(cells, tmp_path):
+    make, entries = cells
+    cell = make()
+    i = cell["argv"].index(f"manifest={tmp_path / 'manifest.jsonl'}")
+    other = tmp_path / "other.jsonl"
+    other.write_text('{"alert_id": "b"}\n', encoding="utf-8")
+    cell["argv"][i] = f"manifest={other}"
+    assert any("not one of the frozen manifests" in p for p in gt.check_cell(cell, FROZEN, entries))
+    cell = make()
+    cell["argv"] = [
+        a if not a.startswith("repos_dir=") else f"repos_dir={tmp_path}" for a in cell["argv"]
+    ]
+    assert any("repos_dir" in p for p in gt.check_cell(cell, FROZEN, entries))
 
 
-def test_the_gate_checks_every_cell_of_a_plan_and_records_it(world, tmp_path):
+def test_a_missing_model_is_not_filled_from_the_environment(cells):
+    make, entries = cells
+    cell = make()
+    i = cell["argv"].index("--model")
+    del cell["argv"][i : i + 2]
+    assert any("--model is None" in p for p in gt.check_cell(cell, FROZEN, entries))
+
+
+def test_the_route_scope_and_condition_must_belong_to_the_method(cells):
+    make, entries = cells
+    cell = make("enforced")
+    cell["argv"][cell["argv"].index("route=auto")] = "route=prompt-only"
+    assert any("has route auto" in p for p in gt.check_cell(cell, FROZEN, entries))
+    cell = make("enforced", "function-only")
+    cell["condition"] = "full"  # the plan says full, the arguments say function-only
+    assert any("names condition" in p for p in gt.check_cell(cell, FROZEN, entries))
+    cell = make("enforced", "function-only")
+    cell["argv"][cell["argv"].index("context_scope=function")] = "context_scope=full"
+    assert any("context_scope" in p for p in gt.check_cell(cell, FROZEN, entries))
+    cell = make("enforced")
+    cell["method"] = "mystery"
+    assert any("unknown method" in p for p in gt.check_cell(cell, FROZEN, entries))
+    cell = make("enforced")
+    cell["argv"][cell["argv"].index("vulnhunterx-repo")] = "single-shot-cwe"
+    assert any("runs approach" in p for p in gt.check_cell(cell, FROZEN, entries))
+
+
+def test_the_gate_checks_every_cell_of_a_plan_and_records_it(world, tmp_path, cells):
+    make, entries = cells
+    freeze = world["freeze"]
+    freeze.write_text(gt.freeze_tool.render(entries), encoding="utf-8")
     (world["dir"] / "freeze.values.json").write_text(
         json.dumps({"explicit_values": {"vertex_runtime": json.dumps(RUNTIME), **FROZEN}}),
         encoding="utf-8",
     )
-    good = {"invocations": [{"method": "a", "condition": "full", "argv": _cell()}]}
     plan = tmp_path / "plan.json"
-    plan.write_text(json.dumps(good), encoding="utf-8")
-    result = gt.gate(world["freeze"], exp_data=None, env={}, plan=plan)
-    assert (
-        result["passed"] is True and result["plan_cells"] == 1 and len(result["plan_sha256"]) == 64
+    plan.write_text(
+        json.dumps({"invocations": [make("enforced"), make("prompt_only")]}), encoding="utf-8"
     )
-    bad = {
-        "invocations": [
-            {"method": "a", "condition": "full", "argv": _cell()},
-            {"method": "b", "condition": "full", "argv": _cell(model="other")},
-        ]
-    }
-    plan.write_text(json.dumps(bad), encoding="utf-8")
-    result = gt.gate(world["freeze"], exp_data=None, env={}, plan=plan)
-    assert result["passed"] is False and result["problems"][0].startswith("cell 2 (b/full)")
+    result = gt.gate(freeze, exp_data=None, env={}, plan=plan)
+    assert (
+        result["passed"] is True and result["plan_cells"] == 2 and len(result["plan_sha256"]) == 64
+    )
+    assert result["plan_cells_summary"] == [
+        "enforced/full repeats=3 first_repeat=1",
+        "prompt_only/full repeats=3 first_repeat=1",
+    ]
+    plan.write_text(
+        json.dumps({"invocations": [make("enforced"), make("prompt_only", model="other")]}),
+        encoding="utf-8",
+    )
+    result = gt.gate(freeze, exp_data=None, env={}, plan=plan)
+    assert result["passed"] is False and result["problems"][0].startswith(
+        "cell 2 (prompt_only/full)"
+    )
     plan.write_text("{}", encoding="utf-8")
     assert any(
         "cannot be checked" in p
-        for p in gt.gate(world["freeze"], exp_data=None, env={}, plan=plan)["problems"]
+        for p in gt.gate(freeze, exp_data=None, env={}, plan=plan)["problems"]
     )
