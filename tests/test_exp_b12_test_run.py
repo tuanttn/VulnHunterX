@@ -320,21 +320,72 @@ def _cell_files(world, rows, calls):
     return inv
 
 
-def test_a_cell_needs_call_records_with_the_frozen_model_id(world):
-    rows = [{"predicted_label": "TP"}, {"predicted_label": "FP"}, {"predicted_label": "ERROR"}]
-    ok = [{"model_returned": "m-1"}, {"model_returned": "m-1"}]
-    inv = _cell_files(world, rows, ok)
+def _result_row(label, run_id, source="policy"):
+    return {
+        "predicted_label": label,
+        "result_metadata": {"run_id": run_id, "decision_source": source},
+    }
+
+
+def _call(run_id, model="m-1", **extra):
+    return {"run_id": run_id, "model_returned": model, **extra}
+
+
+def test_a_cell_needs_a_successful_call_for_each_run_with_the_frozen_model_id(world):
+    rows = [_result_row("TP", "A"), _result_row("FP", "B"), _result_row("ERROR", "C")]
+    inv = _cell_files(world, rows, [_call("A"), _call("B")])
     assert tr.call_log_problems(inv, "m-1") == []
-    short = _cell_files(world, rows, ok[:1])
-    assert any("1 call lines for 2 runs" in p for p in tr.call_log_problems(short, "m-1"))
-    other = _cell_files(world, rows, [*ok, {"model_returned": "m-2"}])
+    # two calls of run A do not hide the missing call of run B
+    hidden = _cell_files(world, rows, [_call("A"), _call("A")])
+    assert any(
+        "1 runs that did not fail have no successful logged call" in p
+        for p in tr.call_log_problems(hidden, "m-1")
+    )
+    other = _cell_files(world, rows, [_call("A"), _call("B"), _call("B", model="m-2")])
     assert any("is not the frozen" in p for p in tr.call_log_problems(other, "m-1"))
-    missing = _cell_files(world, rows, [*ok, {"usage": 1}])
-    assert any("no returned model ID" in p for p in tr.call_log_problems(missing, "m-1"))
+    nomodel = _cell_files(world, rows, [_call("A"), _call("B"), {"run_id": "B", "usage": 1}])
+    assert any("no returned model ID" in p for p in tr.call_log_problems(nomodel, "m-1"))
     (
         inv.run_dir / ("llm_calls_" + inv.checkpoint_names()[0][: -len("_results.json")] + ".jsonl")
     ).unlink()
     assert any("missing or unreadable" in p for p in tr.call_log_problems(inv, "m-1"))
+
+
+def test_a_failed_attempt_that_the_retry_recovered_is_not_a_problem(world):
+    rows = [_result_row("TP", "A2")]  # the retry has its own run ID and call
+    failed = {
+        "run_id": "A1",
+        "model_returned": None,
+        "error": {"status_code": 500, "type": "APIConnectionError"},
+    }
+    inv = _cell_files(world, rows, [failed, _call("A2", retry_of_run_id="A1")])
+    assert tr.call_log_problems(inv, "m-1") == []
+
+
+def test_a_structural_gate_nmd_needs_no_model_call_but_another_nmd_does(world):
+    rows = [_result_row("NMD", "G", source="structural_gate"), _result_row("TP", "A")]
+    inv = _cell_files(world, rows, [_call("A")])
+    assert tr.call_log_problems(inv, "m-1") == []
+    rows = [_result_row("NMD", "G", source="policy"), _result_row("TP", "A")]
+    inv = _cell_files(world, rows, [_call("A")])
+    assert any("no successful logged call" in p for p in tr.call_log_problems(inv, "m-1"))
+
+
+def test_the_check_accepts_the_real_pilot_logs():
+    from pathlib import Path
+
+    pilot = Path(r"D:\Project\VulnHunterX\exp-data\results\pilot\2026-11-30_pilot_round1")
+    if not pilot.is_dir():
+        pytest.skip("the pilot results are not on this machine")
+    plan = json.loads((pilot / "pilot_plan.json").read_text(encoding="utf-8"))
+    model = plan["model"]
+    for cell in plan["invocations"]:
+        inv = type(
+            "Cell",
+            (),
+            {"run_dir": pilot, "checkpoint_names": lambda self, c=cell: c["checkpoints"]},
+        )()
+        assert tr.call_log_problems(inv, model) == [], cell["checkpoints"]
 
 
 def test_the_runner_stops_at_the_first_problem_and_still_hashes_the_directory(

@@ -189,8 +189,13 @@ def guard_problems(base: dict[str, str]) -> list[str]:
 
 
 def call_log_problems(inv: Invocation, model_id: str) -> list[str]:
-    """After a cell: a call-log line for every run that did not fail, all of them with the
-    frozen model ID as the returned one. A cell without call records is not auditable."""
+    """After a cell, from its call log: every run that did not fail, and that the model was
+    asked about, has a successful logged call that carries its run ID; every returned model ID
+    is the frozen one. A cell without call records is not auditable.
+
+    A failed attempt is a line with an ``error`` object. A run that the retry recovered has
+    its own run ID and its own successful call. A structural-gate NMD is decided without a
+    model call (as ``b5_freeze_checks`` allows) and is exempt."""
     problems: list[str] = []
     for name in inv.checkpoint_names():
         log = inv.run_dir / ("llm_calls_" + name[: -len("_results.json")] + ".jsonl")
@@ -202,21 +207,34 @@ def call_log_problems(inv: Invocation, model_id: str) -> list[str]:
         except (OSError, ValueError):
             problems.append(f"{log.name}: call log missing or unreadable")
             continue
-        answered = sum(1 for r in rows if r.get("predicted_label") != "ERROR")
-        if len(lines) < answered:
+        successful = [x for x in lines if "error" not in x]
+        answered = {x.get("run_id") for x in successful if x.get("model_returned")}
+        missing = 0
+        for row in rows:
+            meta = row.get("result_metadata") or {}
+            if row.get("predicted_label") == "ERROR":
+                continue
+            if (
+                meta.get("decision_source") == "structural_gate"
+                and row.get("predicted_label") == "NMD"
+            ):
+                continue
+            if meta.get("run_id") not in answered:
+                missing += 1
+        if missing:
             problems.append(
-                f"{log.name}: {len(lines)} call lines for {answered} runs that did not fail"
+                f"{log.name}: {missing} runs that did not fail have no successful logged call"
             )
         wrong = {
             str(x.get("model_returned"))
-            for x in lines
+            for x in successful
             if x.get("model_returned") not in (None, model_id)
         }
         if wrong:
             problems.append(
                 f"{log.name}: returned model ID {sorted(wrong)} is not the frozen {model_id!r}"
             )
-        if any(x.get("model_returned") is None for x in lines if not x.get("error_type")):
+        if any(not x.get("model_returned") for x in successful):
             problems.append(f"{log.name}: a successful call has no returned model ID")
     return problems
 
