@@ -3,8 +3,16 @@
 The harness does not look at the freeze. This gate does, and it leaves a record in the run
 directory, so that a batch can be traced to a verified freeze.
 
-    python -m scripts.exp.b11_test_gate --freeze docs/paper/freeze/freeze.sha256 \\
-        --exp-data DIR [--plan PLAN.json] [--record RUN_DIR]
+    python -m scripts.exp.b11_test_gate --freeze docs/paper/freeze/freeze.sha256 \
+        --approved-sha256 <hash of the approved freeze, from the run log> --exp-data DIR \
+        --plan PLAN.json --ids SAMPLE_LIST [--track owasp] [--record RUN_DIR]
+
+``--approved-sha256`` is required: a different freeze that is consistent with itself (built from
+the same code with another population or configuration) is refused. ``--plan`` is required for a
+batch; ``--freeze-only`` verifies the freeze alone and marks the record ``freeze_only``, which is
+not a batch gate. The harness does not require the record: the orchestrator of a batch must
+call the gate first, in the same process, and then run exactly the ``argv`` of the plan it gave
+to the gate (the record keeps the plan hash).
 
 It fails (exit 1) when any of these holds:
 - ``freeze verify`` reports a difference (a frozen file, tree, manifest, value or version changed);
@@ -73,11 +81,17 @@ def gate(
     plan: Path | None = None,
     ids_file: Path | None = None,
     track: str = "owasp",
+    approved_sha256: str | None = None,
 ) -> dict[str, Any]:
     effective = effective_env(
         os.environ if env is None else env, REPO_ROOT / ".env" if dotenv is None else dotenv
     )
     problems: list[str] = []
+    actual = hashlib.sha256(freeze.read_bytes()).hexdigest() if freeze.is_file() else None
+    if approved_sha256 is not None and actual != approved_sha256.strip().lower():
+        problems.append(
+            "the freeze is not the approved one (its SHA-256 differs from the approved value)"
+        )
     try:
         problems += [f"freeze: {d}" for d in freeze_tool.verify(freeze, exp_data=exp_data)]
         meta = json.loads(freeze.with_name("freeze.values.json").read_text(encoding="utf-8"))
@@ -126,7 +140,15 @@ def gate(
             cells = len(json.loads(plan.read_text(encoding="utf-8"))["invocations"])
         except (OSError, ValueError, KeyError, TypeError) as exc:
             problems.append(f"the plan file cannot be checked: {exc}")
-    return _record(freeze, problems, state, plan=plan, cells=cells, summary=summary)
+    return _record(
+        freeze,
+        problems,
+        state,
+        plan=plan,
+        cells=cells,
+        summary=summary,
+        pinned=approved_sha256 is not None,
+    )
 
 
 def effective_env(env: Mapping[str, str], dotenv: Path) -> dict[str, str]:
@@ -480,9 +502,12 @@ def _record(
     plan: Path | None = None,
     cells: int | None = None,
     summary: Sequence[str] = (),
+    pinned: bool = False,
 ) -> dict[str, Any]:
     return {
         "passed": not problems,
+        "scope": "batch" if plan is not None else "freeze_only",
+        "freeze_pinned": pinned,
         "problems": problems,
         "freeze_sha256": hashlib.sha256(freeze.read_bytes()).hexdigest()
         if freeze.is_file()
@@ -507,14 +532,31 @@ def main(argv: Sequence[str] | None = None) -> int:
         default="owasp",
         help="the frozen manifests and population the batch is pinned to",
     )
+    ap.add_argument(
+        "--approved-sha256",
+        required=True,
+        help="SHA-256 of the approved freeze.sha256 (from the run log): the file must match it",
+    )
     ap.add_argument("--plan", type=Path, help="runner plan file whose cell arguments are checked")
+    ap.add_argument(
+        "--freeze-only",
+        action="store_true",
+        help="verify the freeze alone; the record is then marked freeze_only and is not a batch gate",
+    )
     ap.add_argument(
         "--ids", type=Path, help="approved alert list (the frozen sample list for OWASP)"
     )
     ap.add_argument("--record", type=Path, help="run directory that receives freeze_gate.json")
     args = ap.parse_args(argv)
+    if args.plan is None and not args.freeze_only:
+        ap.error("--plan is required for a batch (or --freeze-only to verify the freeze alone)")
     result = gate(
-        args.freeze, exp_data=args.exp_data, plan=args.plan, ids_file=args.ids, track=args.track
+        args.freeze,
+        exp_data=args.exp_data,
+        plan=args.plan,
+        ids_file=args.ids,
+        track=args.track,
+        approved_sha256=args.approved_sha256,
     )
     if args.record is not None:
         args.record.mkdir(parents=True, exist_ok=True)
@@ -526,7 +568,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         target.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     for problem in result["problems"]:
         print(f"GATE FAIL  {problem}", file=sys.stderr)
-    print("gate passed" if result["passed"] else "gate FAILED")
+    kind = "batch gate" if result["scope"] == "batch" else "freeze-only check (no batch checked)"
+    print(f"{kind} passed" if result["passed"] else f"{kind} FAILED")
     return 0 if result["passed"] else 1
 
 

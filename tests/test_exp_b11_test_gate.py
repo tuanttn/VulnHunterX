@@ -87,12 +87,41 @@ def test_a_freeze_without_the_frozen_runtime_cannot_be_verified(world):
     assert result["passed"] is False and "cannot be verified" in result["problems"][0]
 
 
+def _sha(path):
+    import hashlib
+
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def test_the_record_is_written_once_per_check_and_never_replaced(world, capsys):
     run = world["dir"] / "run"
-    args = ["--freeze", str(world["freeze"]), "--record", str(run)]
+    args = [
+        "--freeze", str(world["freeze"]), "--approved-sha256", _sha(world["freeze"]),
+        "--freeze-only", "--record", str(run),
+    ]  # fmt: skip
     assert gt.main(args) == 0 and gt.main(args) == 0
     assert sorted(p.name for p in run.iterdir()) == ["freeze_gate.json", "freeze_gate_2.json"]
-    assert "gate passed" in capsys.readouterr().out
+    assert "freeze-only check (no batch checked) passed" in capsys.readouterr().out
+    record = json.loads((run / "freeze_gate.json").read_text(encoding="utf-8"))
+    assert record["scope"] == "freeze_only" and record["freeze_pinned"] is True
+
+
+def test_a_batch_needs_a_plan_and_the_approved_freeze_hash(world, capsys):
+    base = ["--freeze", str(world["freeze"])]
+    with pytest.raises(SystemExit):  # no --plan and no --freeze-only
+        gt.main([*base, "--approved-sha256", _sha(world["freeze"])])
+    assert "--plan is required" in capsys.readouterr().err
+    with pytest.raises(SystemExit):  # no approved hash
+        gt.main([*base, "--freeze-only"])
+
+
+def test_a_different_self_consistent_freeze_is_refused(world):
+    result = gt.gate(world["freeze"], exp_data=None, env={}, approved_sha256="0" * 64)
+    assert result["passed"] is False and "not the approved one" in result["problems"][0]
+    assert gt.gate(world["freeze"], exp_data=None, env={}, approved_sha256=_sha(world["freeze"]))[
+        "passed"
+    ]
+    assert gt.gate(world["freeze"], exp_data=None, env={})["freeze_pinned"] is False
 
 
 def test_the_gate_sees_the_dotenv_keys_the_runner_would_load(world, monkeypatch, tmp_path):
