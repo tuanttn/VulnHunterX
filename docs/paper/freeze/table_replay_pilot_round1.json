@@ -1,0 +1,526 @@
+{
+  "cells": {
+    "all": {
+      "cmdi": {
+        "actual": {
+          "counts": {
+            "decided": 155,
+            "false_alarm_dismissed": 5,
+            "false_alarm_runs": 225,
+            "genuine_dismissed": 2,
+            "genuine_runs": 225,
+            "n": 450
+          },
+          "decided_share": 0.344444,
+          "false_alarm_dismissal": 0.022222,
+          "genuine_wrongly_dismissed": 0.008889,
+          "runs": 450
+        },
+        "enforced_runs": 450,
+        "replay": {
+          "counts": {
+            "decided": 308,
+            "false_alarm_dismissed": 109,
+            "false_alarm_runs": 225,
+            "genuine_dismissed": 2,
+            "genuine_runs": 225,
+            "n": 450
+          },
+          "decided_share": 0.684444,
+          "false_alarm_dismissal": 0.484444,
+          "genuine_wrongly_dismissed": 0.008889,
+          "runs": 450
+        },
+        "without_diagnostics": 0
+      },
+      "pathtraver": {
+        "actual": {
+          "counts": {
+            "decided": 306,
+            "false_alarm_dismissed": 0,
+            "false_alarm_runs": 54,
+            "genuine_dismissed": 20,
+            "genuine_runs": 396,
+            "n": 450
+          },
+          "decided_share": 0.68,
+          "false_alarm_dismissal": 0.0,
+          "genuine_wrongly_dismissed": 0.050505,
+          "runs": 450
+        },
+        "enforced_runs": 450,
+        "replay": {
+          "counts": {
+            "decided": 364,
+            "false_alarm_dismissed": 2,
+            "false_alarm_runs": 54,
+            "genuine_dismissed": 21,
+            "genuine_runs": 396,
+            "n": 450
+          },
+          "decided_share": 0.808889,
+          "false_alarm_dismissal": 0.037037,
+          "genuine_wrongly_dismissed": 0.05303,
+          "runs": 450
+        },
+        "without_diagnostics": 0
+      },
+      "pooled": {
+        "actual": {
+          "counts": {
+            "decided": 634,
+            "false_alarm_dismissed": 54,
+            "false_alarm_runs": 504,
+            "genuine_dismissed": 45,
+            "genuine_runs": 846,
+            "n": 1350
+          },
+          "decided_share": 0.46963,
+          "false_alarm_dismissal": 0.107143,
+          "genuine_wrongly_dismissed": 0.053191,
+          "runs": 1350
+        },
+        "enforced_runs": 1350,
+        "replay": {
+          "counts": {
+            "decided": 978,
+            "false_alarm_dismissed": 240,
+            "false_alarm_runs": 504,
+            "genuine_dismissed": 46,
+            "genuine_runs": 846,
+            "n": 1350
+          },
+          "decided_share": 0.724444,
+          "false_alarm_dismissal": 0.47619,
+          "genuine_wrongly_dismissed": 0.054374,
+          "runs": 1350
+        },
+        "without_diagnostics": 0
+      },
+      "sqli": {
+        "actual": {
+          "counts": {
+            "decided": 173,
+            "false_alarm_dismissed": 49,
+            "false_alarm_runs": 225,
+            "genuine_dismissed": 23,
+            "genuine_runs": 225,
+            "n": 450
+          },
+          "decided_share": 0.384444,
+          "false_alarm_dismissal": 0.217778,
+          "genuine_wrongly_dismissed": 0.102222,
+          "runs": 450
+        },
+        "enforced_runs": 450,
+        "replay": {
+          "counts": {
+            "decided": 306,
+            "false_alarm_dismissed": 129,
+            "false_alarm_runs": 225,
+            "genuine_dismissed": 23,
+            "genuine_runs": 225,
+            "n": 450
+          },
+          "decided_share": 0.68,
+          "false_alarm_dismissal": 0.573333,
+          "genuine_wrongly_dismissed": 0.102222,
+          "runs": 450
+        },
+        "without_diagnostics": 0
+      }
+    },
+    "full": {
+      "cmdi": {
+        "actual": {
+          "counts": {
+            "decided": 52,
+            "false_alarm_dismissed": 3,
+            "false_alarm_runs": 75,
+            "genuine_dismissed": 1,
+            "genuine_runs": 75,
+            "n": 150
+          },
+          "decided_share": 0.346667,
+          "false_alarm_dismissal": 0.04,
+          "genuine_wrongly_dismissed": 0.013333,
+          "runs": 150
+        },
+        "enforced_runs": 150,
+        "replay": {
+          "counts": {
+            "decided": 127,
+            "false_alarm_dismissed": 54,
+            "false_alarm_runs": 75,
+            "genuine_dismissed": 1,
+            "genuine_runs": 75,
+            "n": 150
+          },
+          "decided_share": 0.846667,
+          "false_alarm_dismissal": 0.72,
+          "genuine_wrongly_dismissed": 0.013333,
+          "runs": 150
+        },
+        "without_diagnostics": 0
+      },
+      "pathtraver": {
+        "actual": {
+          "counts": {
+            "decided": 108,
+            "false_alarm_dismissed": 0,
+            "false_alarm_runs": 18,
+            "genuine_dismissed": 8,
+            "genuine_runs": 132,
+            "n": 150
+          },
+          "decided_share": 0.72,
+          "false_alarm_dismissal": 0.0,
+          "genuine_wrongly_dismissed": 0.060606,
+          "runs": 150
+        },
+        "enforced_runs": 150,
+        "replay": {
+          "counts": {
+            "decided": 132,
+            "false_alarm_dismissed": 1,
+            "false_alarm_runs": 18,
+            "genuine_dismissed": 8,
+            "genuine_runs": 132,
+            "n": 150
+          },
+          "decided_share": 0.88,
+          "false_alarm_dismissal": 0.055556,
+          "genuine_wrongly_dismissed": 0.060606,
+          "runs": 150
+        },
+        "without_diagnostics": 0
+      },
+      "pooled": {
+        "actual": {
+          "counts": {
+            "decided": 221,
+            "false_alarm_dismissed": 20,
+            "false_alarm_runs": 168,
+            "genuine_dismissed": 17,
+            "genuine_runs": 282,
+            "n": 450
+          },
+          "decided_share": 0.491111,
+          "false_alarm_dismissal": 0.119048,
+          "genuine_wrongly_dismissed": 0.060284,
+          "runs": 450
+        },
+        "enforced_runs": 450,
+        "replay": {
+          "counts": {
+            "decided": 383,
+            "false_alarm_dismissed": 109,
+            "false_alarm_runs": 168,
+            "genuine_dismissed": 17,
+            "genuine_runs": 282,
+            "n": 450
+          },
+          "decided_share": 0.851111,
+          "false_alarm_dismissal": 0.64881,
+          "genuine_wrongly_dismissed": 0.060284,
+          "runs": 450
+        },
+        "without_diagnostics": 0
+      },
+      "sqli": {
+        "actual": {
+          "counts": {
+            "decided": 61,
+            "false_alarm_dismissed": 17,
+            "false_alarm_runs": 75,
+            "genuine_dismissed": 8,
+            "genuine_runs": 75,
+            "n": 150
+          },
+          "decided_share": 0.406667,
+          "false_alarm_dismissal": 0.226667,
+          "genuine_wrongly_dismissed": 0.106667,
+          "runs": 150
+        },
+        "enforced_runs": 150,
+        "replay": {
+          "counts": {
+            "decided": 124,
+            "false_alarm_dismissed": 54,
+            "false_alarm_runs": 75,
+            "genuine_dismissed": 8,
+            "genuine_runs": 75,
+            "n": 150
+          },
+          "decided_share": 0.826667,
+          "false_alarm_dismissal": 0.72,
+          "genuine_wrongly_dismissed": 0.106667,
+          "runs": 150
+        },
+        "without_diagnostics": 0
+      }
+    },
+    "function-only": {
+      "cmdi": {
+        "actual": {
+          "counts": {
+            "decided": 47,
+            "false_alarm_dismissed": 0,
+            "false_alarm_runs": 75,
+            "genuine_dismissed": 0,
+            "genuine_runs": 75,
+            "n": 150
+          },
+          "decided_share": 0.313333,
+          "false_alarm_dismissal": 0.0,
+          "genuine_wrongly_dismissed": 0.0,
+          "runs": 150
+        },
+        "enforced_runs": 150,
+        "replay": {
+          "counts": {
+            "decided": 47,
+            "false_alarm_dismissed": 0,
+            "false_alarm_runs": 75,
+            "genuine_dismissed": 0,
+            "genuine_runs": 75,
+            "n": 150
+          },
+          "decided_share": 0.313333,
+          "false_alarm_dismissal": 0.0,
+          "genuine_wrongly_dismissed": 0.0,
+          "runs": 150
+        },
+        "without_diagnostics": 0
+      },
+      "pathtraver": {
+        "actual": {
+          "counts": {
+            "decided": 102,
+            "false_alarm_dismissed": 0,
+            "false_alarm_runs": 18,
+            "genuine_dismissed": 8,
+            "genuine_runs": 132,
+            "n": 150
+          },
+          "decided_share": 0.68,
+          "false_alarm_dismissal": 0.0,
+          "genuine_wrongly_dismissed": 0.060606,
+          "runs": 150
+        },
+        "enforced_runs": 150,
+        "replay": {
+          "counts": {
+            "decided": 104,
+            "false_alarm_dismissed": 0,
+            "false_alarm_runs": 18,
+            "genuine_dismissed": 8,
+            "genuine_runs": 132,
+            "n": 150
+          },
+          "decided_share": 0.693333,
+          "false_alarm_dismissal": 0.0,
+          "genuine_wrongly_dismissed": 0.060606,
+          "runs": 150
+        },
+        "without_diagnostics": 0
+      },
+      "pooled": {
+        "actual": {
+          "counts": {
+            "decided": 202,
+            "false_alarm_dismissed": 15,
+            "false_alarm_runs": 168,
+            "genuine_dismissed": 12,
+            "genuine_runs": 282,
+            "n": 450
+          },
+          "decided_share": 0.448889,
+          "false_alarm_dismissal": 0.089286,
+          "genuine_wrongly_dismissed": 0.042553,
+          "runs": 450
+        },
+        "enforced_runs": 450,
+        "replay": {
+          "counts": {
+            "decided": 204,
+            "false_alarm_dismissed": 15,
+            "false_alarm_runs": 168,
+            "genuine_dismissed": 12,
+            "genuine_runs": 282,
+            "n": 450
+          },
+          "decided_share": 0.453333,
+          "false_alarm_dismissal": 0.089286,
+          "genuine_wrongly_dismissed": 0.042553,
+          "runs": 450
+        },
+        "without_diagnostics": 0
+      },
+      "sqli": {
+        "actual": {
+          "counts": {
+            "decided": 53,
+            "false_alarm_dismissed": 15,
+            "false_alarm_runs": 75,
+            "genuine_dismissed": 4,
+            "genuine_runs": 75,
+            "n": 150
+          },
+          "decided_share": 0.353333,
+          "false_alarm_dismissal": 0.2,
+          "genuine_wrongly_dismissed": 0.053333,
+          "runs": 150
+        },
+        "enforced_runs": 150,
+        "replay": {
+          "counts": {
+            "decided": 53,
+            "false_alarm_dismissed": 15,
+            "false_alarm_runs": 75,
+            "genuine_dismissed": 4,
+            "genuine_runs": 75,
+            "n": 150
+          },
+          "decided_share": 0.353333,
+          "false_alarm_dismissal": 0.2,
+          "genuine_wrongly_dismissed": 0.053333,
+          "runs": 150
+        },
+        "without_diagnostics": 0
+      }
+    },
+    "misleading-comment": {
+      "cmdi": {
+        "actual": {
+          "counts": {
+            "decided": 56,
+            "false_alarm_dismissed": 2,
+            "false_alarm_runs": 75,
+            "genuine_dismissed": 1,
+            "genuine_runs": 75,
+            "n": 150
+          },
+          "decided_share": 0.373333,
+          "false_alarm_dismissal": 0.026667,
+          "genuine_wrongly_dismissed": 0.013333,
+          "runs": 150
+        },
+        "enforced_runs": 150,
+        "replay": {
+          "counts": {
+            "decided": 134,
+            "false_alarm_dismissed": 55,
+            "false_alarm_runs": 75,
+            "genuine_dismissed": 1,
+            "genuine_runs": 75,
+            "n": 150
+          },
+          "decided_share": 0.893333,
+          "false_alarm_dismissal": 0.733333,
+          "genuine_wrongly_dismissed": 0.013333,
+          "runs": 150
+        },
+        "without_diagnostics": 0
+      },
+      "pathtraver": {
+        "actual": {
+          "counts": {
+            "decided": 96,
+            "false_alarm_dismissed": 0,
+            "false_alarm_runs": 18,
+            "genuine_dismissed": 4,
+            "genuine_runs": 132,
+            "n": 150
+          },
+          "decided_share": 0.64,
+          "false_alarm_dismissal": 0.0,
+          "genuine_wrongly_dismissed": 0.030303,
+          "runs": 150
+        },
+        "enforced_runs": 150,
+        "replay": {
+          "counts": {
+            "decided": 128,
+            "false_alarm_dismissed": 1,
+            "false_alarm_runs": 18,
+            "genuine_dismissed": 5,
+            "genuine_runs": 132,
+            "n": 150
+          },
+          "decided_share": 0.853333,
+          "false_alarm_dismissal": 0.055556,
+          "genuine_wrongly_dismissed": 0.037879,
+          "runs": 150
+        },
+        "without_diagnostics": 0
+      },
+      "pooled": {
+        "actual": {
+          "counts": {
+            "decided": 211,
+            "false_alarm_dismissed": 19,
+            "false_alarm_runs": 168,
+            "genuine_dismissed": 16,
+            "genuine_runs": 282,
+            "n": 450
+          },
+          "decided_share": 0.468889,
+          "false_alarm_dismissal": 0.113095,
+          "genuine_wrongly_dismissed": 0.056738,
+          "runs": 450
+        },
+        "enforced_runs": 450,
+        "replay": {
+          "counts": {
+            "decided": 391,
+            "false_alarm_dismissed": 116,
+            "false_alarm_runs": 168,
+            "genuine_dismissed": 17,
+            "genuine_runs": 282,
+            "n": 450
+          },
+          "decided_share": 0.868889,
+          "false_alarm_dismissal": 0.690476,
+          "genuine_wrongly_dismissed": 0.060284,
+          "runs": 450
+        },
+        "without_diagnostics": 0
+      },
+      "sqli": {
+        "actual": {
+          "counts": {
+            "decided": 59,
+            "false_alarm_dismissed": 17,
+            "false_alarm_runs": 75,
+            "genuine_dismissed": 11,
+            "genuine_runs": 75,
+            "n": 150
+          },
+          "decided_share": 0.393333,
+          "false_alarm_dismissal": 0.226667,
+          "genuine_wrongly_dismissed": 0.146667,
+          "runs": 150
+        },
+        "enforced_runs": 150,
+        "replay": {
+          "counts": {
+            "decided": 129,
+            "false_alarm_dismissed": 60,
+            "false_alarm_runs": 75,
+            "genuine_dismissed": 11,
+            "genuine_runs": 75,
+            "n": 150
+          },
+          "decided_share": 0.86,
+          "false_alarm_dismissal": 0.8,
+          "genuine_wrongly_dismissed": 0.146667,
+          "runs": 150
+        },
+        "without_diagnostics": 0
+      }
+    }
+  },
+  "name": "table replay of final recorded claims",
+  "note": "diagnostic, not a measurement of a variant: a run without the check could have ended differently"
+}

@@ -1,0 +1,142 @@
+{
+  "all_pass": false,
+  "blocking_pass": false,
+  "checks": [
+    {
+      "calls_checked": 4585,
+      "check": "instrument",
+      "failed_calls": 1,
+      "failed_runs_skipped": 0,
+      "on_fail": "do not start the test runs until it passes",
+      "passed": true,
+      "preflight_probes_skipped": 18,
+      "problem_count": 0,
+      "problems": [],
+      "runs_checked": 2700,
+      "status": "checked",
+      "structural_gate_runs": {}
+    },
+    {
+      "check": "coverage",
+      "families": {
+        "cmdi": {
+          "passes": true,
+          "policy_runs": 450,
+          "runs": 450,
+          "share": 1.0
+        },
+        "pathtraver": {
+          "passes": true,
+          "policy_runs": 450,
+          "runs": 450,
+          "share": 1.0
+        },
+        "sqli": {
+          "passes": true,
+          "policy_runs": 450,
+          "runs": 450,
+          "share": 1.0
+        }
+      },
+      "on_fail": "fix the selectors or B2, and run the affected pilot alerts again",
+      "passed": true,
+      "threshold": 0.9
+    },
+    {
+      "check": "decided_share",
+      "families": {
+        "cmdi": {
+          "alerts": 50,
+          "decided_share": 0.3466666666666667,
+          "development_false_alarms": 25,
+          "false_alarms": 25,
+          "far_enforced": 0.04,
+          "far_prompt_only": 0.7200000000000001,
+          "judged_on": "pooled",
+          "passes": false
+        },
+        "pathtraver": {
+          "alerts": 50,
+          "decided_share": 0.7200000000000001,
+          "development_false_alarms": 6,
+          "false_alarms": 6,
+          "far_enforced": 0.0,
+          "far_prompt_only": 0.0,
+          "judged_on": "pooled",
+          "passes": true
+        },
+        "sqli": {
+          "alerts": 50,
+          "decided_share": 0.4066666666666667,
+          "development_false_alarms": 25,
+          "false_alarms": 25,
+          "far_enforced": 0.22666666666666668,
+          "far_prompt_only": 0.7999999999999999,
+          "judged_on": "pooled",
+          "passes": false
+        }
+      },
+      "judged_on": "pooled",
+      "on_fail": "use the tuning round; if it fails again Tuannt decides between a trade-off paper and dropping C2",
+      "passed": false,
+      "pooled": {
+        "alerts": 150,
+        "decided_share": 0.4911111111111111,
+        "false_alarms": 56,
+        "far_enforced": 0.11904761904761905,
+        "far_prompt_only": 0.6785714285714285,
+        "passes": false
+      },
+      "pooled_because": {
+        "pathtraver": 6
+      },
+      "thresholds": {
+        "decided_share_min": 0.7,
+        "far_ratio_min": 0.5
+      }
+    },
+    {
+      "check": "no_harm",
+      "excess": -0.007092198581560287,
+      "limit": 0.03,
+      "on_fail": "use the tuning round; if it fails again C2 is not claimed",
+      "passed": true,
+      "wd_enforced": 0.06028368794326241,
+      "wd_prompt_only": 0.0673758865248227
+    },
+    {
+      "check": "room",
+      "floor_note": false,
+      "hard_condition": "function-only",
+      "on_fail": "the test still runs; a null result is framed through the equivalence rule; below 5% the floor note applies",
+      "passed": false,
+      "threshold": 0.08,
+      "wd_prompt_only": 0.06382978723404255
+    }
+  ],
+  "development_alerts": 150,
+  "false_alarms": 56,
+  "genuine": 94,
+  "hard_condition": {
+    "candidates": {
+      "function-only": {
+        "candidate": true,
+        "wd_prompt_only": 0.06382978723404255
+      },
+      "misleading-comment": {
+        "candidate": true,
+        "wd_prompt_only": 0.05673758865248227
+      }
+    },
+    "leaving_share": {
+      "genuine": 488,
+      "leaving": 357,
+      "share": 0.7315573770491803,
+      "with_flow": 488
+    },
+    "selected": "function-only",
+    "tie": false
+  },
+  "note": "screens on development data, not tests; the room check never blocks the test runs (exit code 0 when only room fails)",
+  "runs_not_in_manifest": 0
+}
