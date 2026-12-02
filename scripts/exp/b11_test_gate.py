@@ -229,6 +229,23 @@ TRACKS: dict[str, dict[str, str]] = {
         "manifest_mc": "ext/owasp_manifest_mc",
         "ids": "ext/sample_list",
     },
+    "realapp": {
+        "manifest": "ext/realapp_manifest",
+        "manifest_mc": "ext/realapp_manifest_mc",
+        "ids": "ext/realapp_sample_list",
+    },
+    # The AI track runs in full context only (plan v3.3 section 5.3): it has no comment copy.
+    "ai": {
+        "manifest": "ext/ai_manifest",
+        "ids": "ext/ai_sample_list",
+    },
+}
+# The conditions a track may run. The OWASP and real-application tracks run both; the AI track
+# runs full context only, so a hard-condition cell on it is a plan error.
+TRACK_CONDITIONS: dict[str, tuple[str, ...]] = {
+    "owasp": ("full", "function-only", "misleading-comment"),
+    "realapp": ("full", "function-only", "misleading-comment"),
+    "ai": ("full",),
 }
 # The only files a fresh run directory may hold before a batch: the gate's own records.
 GATE_RECORD = re.compile(r"^freeze_gate(_\d+)?\.json$")
@@ -351,11 +368,16 @@ def check_argv(
                 problems.append(
                     f"{len(missing)} approved alerts are not in the manifest of the cell"
                 )
-        wanted_names = (
-            [TRACKS[track]["manifest"], TRACKS[track]["manifest_mc"]]
-            if misleading is None
-            else [TRACKS[track]["manifest_mc" if misleading else "manifest"]]
-        )
+        track_entries = TRACKS[track]
+        if misleading is None:
+            wanted_names = [
+                track_entries["manifest"],
+                *([track_entries["manifest_mc"]] if "manifest_mc" in track_entries else []),
+            ]
+        elif misleading and "manifest_mc" not in track_entries:
+            wanted_names = []
+        else:
+            wanted_names = [track_entries["manifest_mc" if misleading else "manifest"]]
         if digest is None or digest not in {entries.get(n) for n in wanted_names}:
             problems.append(
                 f"the manifest of the cell is not the frozen {' or '.join(wanted_names)}"
@@ -452,6 +474,8 @@ def check_cell(
             f"method {cell['method']} has route {route}, the cell has {options.get('route')!r}"
         )
     condition = cell.get("condition")
+    if condition not in TRACK_CONDITIONS[track]:
+        problems.append(f"condition {condition!r} is not one the {track} track runs")
     if flags.get("--condition") != [condition]:
         problems.append(
             f"the plan names condition {condition!r}, the arguments have {flags.get('--condition')}"

@@ -82,6 +82,7 @@ def _args(world, **over):
         "manifest": world["manifest"], "manifest_mc": world["manifest_mc"],
         "repos_dir": gt.REPO_ROOT / "repos", "output_dir": gt.REPO_ROOT / "output",
         "expect_size": 6, "max_failed_share": 0.1, "execute": False, "dry_run": False,
+        "track": "owasp",
     }  # fmt: skip
     return argparse.Namespace(**{**base, **over})
 
@@ -462,3 +463,49 @@ def test_an_input_changed_between_two_cells_stops_the_batch_before_the_next_one(
     assert rc == 1 and len(calls) == 1  # the second cell never started
     assert "manifest.jsonl changed since the plan was approved" in capsys.readouterr().err
     assert (plan[0].run_dir / "SHA256SUMS").is_file()  # the directory is still sealed
+
+
+def _track_plan(world, track):
+    values = tr.frozen_values(world["freeze"])
+    ids = tr.ensure_ids_file(world["sample"], world["ids"])
+    return tr.build_plan(_args(world, track=track), values, len(ids), "2026-12-02"), values, ids
+
+
+def test_the_real_application_track_has_the_same_matrix_in_its_own_directory(world):
+    plan, _, ids = _track_plan(world, "realapp")
+    assert len(plan) == 15 and sum(c.runs for c in plan) == 15 * len(ids)
+    assert plan[0].run_dir.name.endswith("_test_realapp")
+    assert {c.condition for c in plan} == {"full", "function-only"}
+
+
+def test_the_ai_track_is_enforced_and_prompt_only_once_in_full_context(world):
+    plan, _, ids = _track_plan(world, "ai")
+    assert [(c.method, c.condition, c.first_repeat) for c in plan] in (
+        [("enforced", "full", 1), ("prompt_only", "full", 1)],
+        [("prompt_only", "full", 1), ("enforced", "full", 1)],
+    )
+    assert sum(c.runs for c in plan) == 2 * len(ids)
+    assert plan[0].run_dir.name.endswith("_test_ai")
+
+
+def test_the_gate_has_the_three_tracks_and_the_ai_track_has_no_comment_copy():
+    assert set(gt.TRACKS) == {"owasp", "realapp", "ai"}
+    assert "manifest_mc" not in gt.TRACKS["ai"]
+    assert gt.TRACK_CONDITIONS["ai"] == ("full",)
+
+
+def test_the_gate_refuses_a_hard_condition_cell_on_the_ai_track(world):
+    plan, values, ids = _track_plan(world, "owasp")  # the owasp plan has hard-condition cells
+    suffixes = tuple(json.loads(gt.freeze_tool.SPEC_PATH.read_text("utf-8"))["text_suffixes"])
+    digest = gt.freeze_tool._digest(world["manifest"].read_bytes(), ".jsonl", suffixes)
+    entries = {"ext/ai_manifest": digest}
+    run_dir = world["tmp"] / "runs" / "fresh_ai"
+    run_dir.mkdir(parents=True)
+    hard = next(c for c in plan if c.condition == "function-only")
+    cell = {
+        "method": hard.method,
+        "condition": hard.condition,
+        "argv": [str(a).replace(str(hard.run_dir), str(run_dir)) for a in hard.argv],
+    }
+    problems = gt.check_cell(cell, {**values}, entries, set(ids), "test_plan.json", "ai")
+    assert any("is not one the ai track runs" in p for p in problems)

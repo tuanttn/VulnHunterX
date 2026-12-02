@@ -97,6 +97,21 @@ SINGLE_RUN_METHODS: tuple[tuple[str, str, str | None, str], ...] = (
 )
 REPEATS = 3
 RUNS_PER_ALERT = 15
+# Per track: (the conditions, repeats of the two variants, whether the one-run methods run,
+# the number of alerts the frozen list must hold, the folder under work/ with its files).
+# OWASP and the real-application track follow plan v3.3 section 5.3 in full. The AI track is
+# enforced and prompt-only, one run, full context only: 2 runs per alert.
+TRACK_PLANS: dict[str, dict[str, Any]] = {
+    "owasp": {"hard": True, "repeats": REPEATS, "single_runs": True, "size": 809,
+              "dir": "test", "sample": "owasp_sample.jsonl", "ids": "owasp_ids.txt",
+              "manifest": "shopapp-java/manifest.jsonl", "manifest_mc": "shopapp-java/manifest_mc.jsonl"},
+    "realapp": {"hard": True, "repeats": REPEATS, "single_runs": True, "size": 252,
+                "dir": "test_realapp", "sample": "sample.jsonl", "ids": "ids.txt",
+                "manifest": "test_realapp/manifest.jsonl", "manifest_mc": "test_realapp/manifest_mc.jsonl"},
+    "ai": {"hard": False, "repeats": 1, "single_runs": False, "size": 79,
+           "dir": "test_ai", "sample": "sample.jsonl", "ids": "ids.txt",
+           "manifest": "b7/ai_manifest.jsonl", "manifest_mc": None},
+}  # fmt: skip
 
 
 def frozen_values(freeze: Path) -> dict[str, str]:
@@ -292,7 +307,7 @@ def run_cells(
 
 def run_dir_for(args: argparse.Namespace, stamp: str) -> Path:
     kind = "dryrun_" if args.dry_run else ""
-    return Path(args.results_root) / f"{stamp}_{kind}test_owasp"
+    return Path(args.results_root) / f"{stamp}_{kind}test_{args.track}"
 
 
 def build_plan(
@@ -302,7 +317,8 @@ def build_plan(
     one-run methods of the condition; the single call last."""
     run_dir = run_dir_for(args, stamp)
     level = int(values["parallel_sessions"])
-    conditions = ("full", values["hard_condition"])
+    spec = TRACK_PLANS[args.track]
+    conditions = ("full", values["hard_condition"]) if spec["hard"] else ("full",)
 
     def cell(
         method: str, approach: str, route: str | None, repeats: int, condition: str, first: int
@@ -328,13 +344,13 @@ def build_plan(
 
     plan: list[Invocation] = []
     for ci, condition in enumerate(conditions):
-        for repeat in range(1, REPEATS + 1):
+        for repeat in range(1, spec["repeats"] + 1):
             for method, approach, route in variant_order(ci, repeat):
                 plan.append(cell(method, approach, route, 1, condition, repeat))
-        for method, approach, route, where in SINGLE_RUN_METHODS:
+        for method, approach, route, where in SINGLE_RUN_METHODS if spec["single_runs"] else ():
             if where == "both":
                 plan.append(cell(method, approach, route, 1, condition, 1))
-    for method, approach, route, where in SINGLE_RUN_METHODS:
+    for method, approach, route, where in SINGLE_RUN_METHODS if spec["single_runs"] else ():
         if where == "full":
             plan.append(cell(method, approach, route, 1, "full", 1))
     return plan
@@ -391,18 +407,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--approved-sha256", help="SHA-256 of the approved freeze.sha256 (from the run log)"
     )
     ap.add_argument(
-        "--sample-list", type=Path, default=exp / "work" / "test" / "owasp_sample.jsonl"
+        "--track",
+        choices=sorted(TRACK_PLANS),
+        default="owasp",
+        help="owasp (809 alerts), realapp (252) or ai (79); the inputs below default to its files",
     )
-    ap.add_argument("--ids-file", type=Path, default=exp / "work" / "test" / "owasp_ids.txt")
-    ap.add_argument(
-        "--manifest", type=Path, default=exp / "work" / "shopapp-java" / "manifest.jsonl"
-    )
-    ap.add_argument(
-        "--manifest-mc", type=Path, default=exp / "work" / "shopapp-java" / "manifest_mc.jsonl"
-    )
+    ap.add_argument("--sample-list", type=Path, default=None)
+    ap.add_argument("--ids-file", type=Path, default=None)
+    ap.add_argument("--manifest", type=Path, default=None)
+    ap.add_argument("--manifest-mc", type=Path, default=None)
     ap.add_argument("--repos-dir", type=Path, default=REPO_ROOT / "repos")
     ap.add_argument("--output-dir", type=Path, default=REPO_ROOT / "output")
-    ap.add_argument("--expect-size", type=int, default=809)
+    ap.add_argument("--expect-size", type=int, default=None, help="default: the size of the track")
     ap.add_argument(
         "--max-failed-share",
         type=float,
@@ -414,6 +430,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--dry-run", action="store_true", help="harness dry run: no model call, no gate"
     )
     args = ap.parse_args(argv)
+    spec = TRACK_PLANS[args.track]
+    work = args.exp_data / "work"
+    args.sample_list = args.sample_list or work / spec["dir"] / spec["sample"]
+    args.ids_file = args.ids_file or work / spec["dir"] / spec["ids"]
+    args.manifest = args.manifest or work / spec["manifest"]
+    # The AI track has no comment copy (full context only): its one manifest stands for both.
+    args.manifest_mc = args.manifest_mc or work / (spec["manifest_mc"] or spec["manifest"])
+    if args.expect_size is None:
+        args.expect_size = spec["size"]
 
     if args.verify is not None:
         bad = verify_sums(args.verify)
@@ -484,6 +509,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     str(args.exp_data),
                     "--plan",
                     str(plan_path),
+                    "--track",
+                    args.track,
                     "--ids",
                     str(args.sample_list),
                     "--record",
